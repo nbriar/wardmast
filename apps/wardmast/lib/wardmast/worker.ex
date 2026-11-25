@@ -6541,7 +6541,8 @@ defmodule Wardmast.Worker do
     {provider, model} = respawn_routing(state)
 
     with %{} = port_args <- spawn_args || :no_spawn_args,
-         {:ok, new_args} <- inject_nudge_argv(port_args, nudge, provider),
+         {:ok, new_args} <-
+           inject_nudge_argv(port_args, nudge_insert(meta, nudge, provider), provider),
          # bd-1efc24: never pass `--resume` for a session that is gone.
          {new_args, nudge, fresh_sid} <-
            session_checked_argv(new_args, nudge, provider, Keyword.get(opts, :force_fresh, false)),
@@ -6713,7 +6714,22 @@ defmodule Wardmast.Worker do
   # original prompt). If no `--print` slot is present (test fixtures, custom
   # commands) we accept the argv unchanged and rely on the fixture to honor a
   # re-run; the cap then bounds how many times we try.
-  defp inject_nudge_argv(%{argv: argv} = port_args, nudge, provider) when is_list(argv) do
+  # Local: a session-level resume (bd-1z7624) launched
+  # with `--resume <prior sid>` but stashed the dispatch argv, whose
+  # `--session-id <fresh uuid>` never ran. Splicing that argv resumes an id
+  # Claude never saw. The session that actually ran is the pre-assigned id in
+  # meta, so a Claude nudge resumes that one; if its history is gone,
+  # `session_checked_argv/4` relaunches fresh and briefed instead.
+  defp nudge_insert(meta, nudge, provider) do
+    sid = meta && (Map.get(meta, :preassigned_session_id) || Map.get(meta, :session_id))
+
+    if agent_adapter_for_provider(provider) == Wardmast.Agents.Claude and is_binary(sid) and
+         sid != "",
+       do: ["--resume", sid, nudge],
+       else: [nudge]
+  end
+
+  defp inject_nudge_argv(%{argv: argv} = port_args, insert, provider) when is_list(argv) do
     adapter = agent_adapter_for_provider(provider)
 
     if Code.ensure_loaded?(adapter) and function_exported?(adapter, :splice_prompt, 2) do
@@ -6727,7 +6743,7 @@ defmodule Wardmast.Worker do
       # compile --warnings-as-errors` then fails on. The dynamic dispatch is
       # the point, not an oversight.
       # credo:disable-for-next-line Credo.Check.Refactor.Apply
-      case apply(adapter, :splice_prompt, [argv, [nudge]]) do
+      case apply(adapter, :splice_prompt, [argv, insert]) do
         {:ok, new_argv} -> {:ok, %{port_args | argv: new_argv}}
         {:error, :no_print_slot} -> {:ok, port_args}
       end
@@ -6742,7 +6758,7 @@ defmodule Wardmast.Worker do
     end
   end
 
-  defp inject_nudge_argv(_port_args, _nudge, _provider), do: {:error, :missing_argv}
+  defp inject_nudge_argv(_port_args, _insert, _provider), do: {:error, :missing_argv}
 
   @doc false
   @spec commit_nudge_prompt(map(), :uncommitted | :no_commits) :: String.t()
