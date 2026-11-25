@@ -42,6 +42,8 @@ defmodule Wardmast.Tasks.Lifecycle.Dispatchable do
       MR pipelines waiting on a CI runner (`Wardmast.Board.CiBackpressure`, #1126);
     * `:pair_session` — `{:hold, session_id}` while a live pair session claims
       the ticket (`Wardmast.Sessions.Pair`, bd-7p6a9o); absent or `nil` otherwise.
+    * `:target_red` — `:ok`, or `{:hold, detail}`: the ticket's repo's target branch
+      is red (`Wardmast.Board.TargetRedHold`, local patch);
 
   ## Holds, in precedence order
 
@@ -61,6 +63,7 @@ defmodule Wardmast.Tasks.Lifecycle.Dispatchable do
   | `{:guardrail, detail}` | no model its guardrails allow can take it, or a permission awaits the operator's grant |
   | `{:local_capacity, phrase}` | it can only run on the primary, whose own cap is full |
   | `{:ci_saturated, detail}` | its repo's CI queue is saturated (`worker.repos.<repo>.ci_backpressure`) |
+  | `{:target_red, detail}` | its repo's target branch is red (`worker.repos.<repo>.hold_on_target_red`) |
   | `:paused` | the scheduler is paused |
   """
 
@@ -77,6 +80,7 @@ defmodule Wardmast.Tasks.Lifecycle.Dispatchable do
           | {:guardrail, String.t()}
           | {:local_capacity, String.t()}
           | {:ci_saturated, String.t()}
+          | {:target_red, String.t()}
           | :paused
           | {:pair_session, String.t()}
 
@@ -100,7 +104,8 @@ defmodule Wardmast.Tasks.Lifecycle.Dispatchable do
          :ok <- provider_constraint_hold(ctx),
          :ok <- guardrail_hold(ctx),
          :ok <- local_capacity_hold(ctx),
-         :ok <- ci_saturated_hold(ctx) do
+         :ok <- ci_saturated_hold(ctx),
+         :ok <- target_red_hold(ctx) do
       board_hold(ctx)
     end
   end
@@ -122,6 +127,7 @@ defmodule Wardmast.Tasks.Lifecycle.Dispatchable do
   def describe_hold({:guardrail, detail}), do: "guardrail (#{detail})"
   def describe_hold({:local_capacity, phrase}), do: phrase
   def describe_hold({:ci_saturated, detail}), do: "CI saturated (#{detail})"
+  def describe_hold({:target_red, detail}), do: "target branch red (#{detail})"
   def describe_hold(:paused), do: "scheduler paused"
 
   def describe_hold({:pair_session, session_id}),
@@ -208,6 +214,11 @@ defmodule Wardmast.Tasks.Lifecycle.Dispatchable do
   # the above: it does not hold the queue behind it, whose repos may have room.
   defp ci_saturated_hold(%{ci_saturated: {:hold, detail}}), do: {:held, {:ci_saturated, detail}}
   defp ci_saturated_hold(_ctx), do: :ok
+
+  # Local: the ticket's repo's target branch is red, so a branch cut from it now
+  # would only go red too. The card's own block: other repos' cards still go.
+  defp target_red_hold(%{target_red: {:hold, detail}}), do: {:held, {:target_red, detail}}
+  defp target_red_hold(_ctx), do: :ok
 
   defp board_hold(%{paused: true}), do: {:held, :paused}
   defp board_hold(_ctx), do: :ok

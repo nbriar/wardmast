@@ -146,6 +146,7 @@ defmodule Wardmast.Board.Scheduler do
           optional(:card_guardrail) => %{optional(String.t()) => :ok | {:hold, String.t()}},
           optional(:card_ci) => %{optional(String.t()) => :ok | {:hold, String.t()}},
           optional(:card_pair) => %{optional(String.t()) => {:hold, String.t()}},
+          optional(:card_target_red) => %{optional(String.t()) => {:hold, String.t()}},
           optional(:dispatch_holds) => %{optional(String.t()) => {:hold, String.t()}},
           optional(:paused) => boolean(),
           optional(:walk) => walk()
@@ -365,6 +366,10 @@ defmodule Wardmast.Board.Scheduler do
   defp phrase({:pair_session, _session_id} = hold, _mutex),
     do: "held — " <> Lifecycle.describe_hold(hold)
 
+  # Local: `held — target branch red (…)`.
+  defp phrase({:target_red, _detail} = hold, _mutex),
+    do: "held — " <> Lifecycle.describe_hold(hold)
+
   defp phrase(hold, _mutex), do: "blocked — " <> Lifecycle.describe_hold(hold)
 
   # A bare list of ids is accepted so a caller that has no states to report
@@ -423,6 +428,7 @@ defmodule Wardmast.Board.Scheduler do
       card_guardrail: Map.get(input, :card_guardrail) || %{},
       card_ci: Map.get(input, :card_ci) || %{},
       card_pair: Map.get(input, :card_pair) || %{},
+      card_target_red: Map.get(input, :card_target_red) || %{},
       dispatch_holds: Map.get(input, :dispatch_holds) || %{}
     }
   end
@@ -462,6 +468,7 @@ defmodule Wardmast.Board.Scheduler do
       guardrail: Map.get(board.card_guardrail, card.id),
       ci_saturated: Map.get(board.card_ci, card.id),
       pair_session: Map.get(board.card_pair, card.id),
+      target_red: Map.get(board.card_target_red, card.id),
       scope: scope_of(card),
       repo: Map.get(card, :repo),
       in_flight: acc.in_flight
