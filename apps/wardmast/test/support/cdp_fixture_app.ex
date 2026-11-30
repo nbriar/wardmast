@@ -40,10 +40,35 @@ defmodule Wardmast.Test.CdpFixtureApp do
   get "/login" do
     html(conn, """
     <h1 id="title">Sign in</h1>
+    #{if conn.query_string == "error=1", do: ~s(<div role="alert">Invalid email or password<br>second line</div>), else: ""}
     <form method="post" action="/login#{if conn.query_string == "stay=1", do: "?stay=1", else: ""}">
       <input id="email" name="email"><input id="password" name="password" type="password">
       <button id="go">Sign in</button>
     </form>
+    """)
+  end
+
+  # A LiveView-style sign-in: the socket "connects" 600 ms after load, wiping whatever was typed
+  # and only then adding `phx-connected`; a submit before that is swallowed.
+  get "/lv-login" do
+    html(conn, """
+    <h1 id="title">Sign in</h1>
+    <div data-phx-main id="main">
+    <form id="lvform" method="post" action="/login">
+      <input id="email" name="email"><input id="password" name="password" type="password">
+      <button id="go">Sign in</button>
+    </form></div>
+    <script>
+      var connected = false;
+      document.getElementById('lvform').addEventListener('submit', function (e) {
+        if (!connected) e.preventDefault();
+      });
+      setTimeout(function () {
+        document.getElementById('lvform').reset();
+        connected = true;
+        document.getElementById('main').classList.add('phx-connected');
+      }, 600);
+    </script>
     """)
   end
 
@@ -57,7 +82,7 @@ defmodule Wardmast.Test.CdpFixtureApp do
         |> redirect(if stay, do: "/login?ok=1", else: "/home")
 
       _ ->
-        redirect(conn, "/login")
+        redirect(conn, "/login?error=1")
     end
   end
 
@@ -92,6 +117,31 @@ defmodule Wardmast.Test.CdpFixtureApp do
     end
   end
 
+  # A transient network failure: the first three requests for an id get no response at all (the
+  # handler dies, the socket closes: the browser's ERR_EMPTY_RESPONSE; Chrome itself retries a
+  # dropped request once), later ones switch the tenant.
+  get "/flaky-switch/:id" do
+    key = {__MODULE__, :flaky, id}
+
+    if :persistent_term.get(key, 0) >= 3 do
+      conn |> put_resp_cookie("tenant", id) |> redirect("/reports")
+    else
+      :persistent_term.put(key, :persistent_term.get(key, 0) + 1)
+      {_adapter, %{transport: %{socket: socket}}} = conn.adapter
+      ThousandIsland.Socket.close(socket)
+      Process.exit(self(), :kill)
+      conn
+    end
+  end
+
+  # A route that never answers: every request is dropped (ERR_EMPTY_RESPONSE), on every retry.
+  get "/always-drop" do
+    {_adapter, %{transport: %{socket: socket}}} = conn.adapter
+    ThousandIsland.Socket.close(socket)
+    Process.exit(self(), :kill)
+    conn
+  end
+
   get "/reports" do
     cond do
       not logged_in?(conn) ->
@@ -103,6 +153,10 @@ defmodule Wardmast.Test.CdpFixtureApp do
       true ->
         html(conn, ~s(<h1 id="picker">Select an Organization</h1>))
     end
+  end
+
+  get "/moved" do
+    redirect(conn, "/home")
   end
 
   get "/expired" do
