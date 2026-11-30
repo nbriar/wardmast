@@ -2499,19 +2499,38 @@ defmodule WardmastWeb.TaskDetailLive do
     >
       <div class="p-4 sm:p-6 max-w-[1400px] mx-auto flex flex-col gap-[var(--space-4)]">
         <%!-- ── Toolbar ──────────────────────────────────────────────────
-             Breadcrumb, the id itself and the ticket's lifecycle-state chip. The whole
-             crumb trail is one link up to the index — a per-segment crumb
-             would be three links to two pages. --%>
+             Breadcrumb, the id itself and the ticket's lifecycle-state chip.
+             Board and Tickets are separate links to their own pages; the
+             separators sit outside them and the id is the current page. --%>
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div class="flex items-center gap-2 min-w-0 text-[11.5px] font-[family-name:var(--font-mono)] text-[var(--text-label)]">
-            <.link
-              navigate={~p"/tasks"}
-              title="Up to the tickets index"
-              class="hover:text-[var(--text-title)] transition-colors"
-            >
-              Board / Tickets /
-            </.link>
-            <code class="text-[var(--text-title)]">{@task_id}</code>
+            <nav id="task-breadcrumb" aria-label="Breadcrumb" class="flex items-center gap-1 min-w-0">
+              <.link
+                id="task-breadcrumb-board"
+                navigate={~p"/"}
+                title="Back to the board"
+                class="hover:text-[var(--text-title)] transition-colors"
+              >
+                Board
+              </.link>
+              <span aria-hidden="true">/</span>
+              <.link
+                id="task-breadcrumb-tickets"
+                navigate={~p"/tasks"}
+                title="Up to the tickets index"
+                class="hover:text-[var(--text-title)] transition-colors"
+              >
+                Tickets
+              </.link>
+              <span aria-hidden="true">/</span>
+              <code
+                id="task-breadcrumb-current"
+                aria-current="page"
+                class="text-[var(--text-title)]"
+              >
+                {@task_id}
+              </code>
+            </nav>
             <WardmastWeb.CoreComponents.Core.copy_id id={@task_id} />
             <.status_chip
               :if={@task}
