@@ -2173,15 +2173,29 @@ defmodule Wardmast.Worker do
 
   # bd-a6vh2x: a run that stopped on its provider's quota did not crash, so
   # resuming it once the hold lifts is not another attempt at a crashed run.
+  #
+  # Nor did a run the ReviewGate sent back (`:review_gate_rejected` /
+  # `:review_gate_inconclusive`): resuming it is the next review round, normal
+  # work, so it must not spend the `run_crashed` resume budget
+  # (`attention.run_crashed_max_resumes`).
   defp prior_run_failed?(run_id) do
     case Ash.get(Wardmast.Workers.Run, run_id) do
       {:ok, %{stop_category: "quota_exhausted"}} -> false
-      {:ok, %{outcome: outcome}} -> outcome in [:failed, :interrupted]
+      {:ok, %{outcome: :failed, failure_reason: reason}} -> not review_gate_reason?(reason)
+      {:ok, %{outcome: outcome}} -> outcome == :interrupted
       _ -> false
     end
   rescue
     _ -> false
   end
+
+  # Stored as "review_gate_rejected" or, inspected, ":review_gate_rejected".
+  @review_gate_failure_strings Enum.flat_map(
+                                 [:review_gate_rejected, :review_gate_inconclusive],
+                                 &[Atom.to_string(&1), inspect(&1)]
+                               )
+
+  defp review_gate_reason?(reason), do: reason in @review_gate_failure_strings
 
   defp stringify_failure(nil), do: nil
   defp stringify_failure(s) when is_binary(s), do: s

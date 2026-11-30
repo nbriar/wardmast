@@ -17,7 +17,7 @@ defmodule Wardmast.Tasks.PullFromMergeQueueTest do
   import ExUnit.CaptureLog
 
   alias Wardmast.Mergers.PendingMerge
-  alias Wardmast.Tasks.{Issue, PullRequest, Workspace}
+  alias Wardmast.Tasks.{Attention, Issue, PullRequest, Workspace}
   alias Wardmast.Test.StubMerger
   alias Wardmast.Worker.Watchdog
   alias Wardmast.Workflows.PendingMergeSweeper
@@ -115,6 +115,27 @@ defmodule Wardmast.Tasks.PullFromMergeQueueTest do
     assert PendingMerge.get(pulled) == nil
     assert {pulled.state, pulled.pr_ref} == {:merging, "!pl1"}
     assert StubMerger.merge_count("!pl1") == 0
+  end
+
+  # nbriar/wardmast#10: the Watchdog raised `awaiting_manual_merge` while a
+  # conflict pass had the ticket back at work; the pass's end still takes it
+  # back to Merging. A cause that is not the merge path's still holds it.
+  test "a finished pass returns a ticket carrying awaiting_manual_merge to Merging", %{ws: ws} do
+    task = merging_ticket(ws, "!pl4")
+    :ok = PullRequest.pull(task.id)
+
+    :ok = Issue.back_to_work(task.id)
+    {:ok, _} = Attention.raise_cause(task.id, :awaiting_manual_merge, "approved")
+    assert ticket(task.id).attention_cause == :awaiting_manual_merge
+
+    assert :ok = PullRequest.back_to_merging(task.id)
+    assert %{state: :merging, attention_cause: nil} = ticket(task.id)
+
+    :ok = Issue.back_to_work(task.id)
+    {:ok, _} = Attention.raise_cause(task.id, :run_crashed, "boom")
+
+    assert :ok = PullRequest.back_to_merging(task.id)
+    assert %{state: :active, attention_cause: :run_crashed} = ticket(task.id)
   end
 
   test "no automatic restart undoes it, and nothing merges the PR", %{ws: ws} do
