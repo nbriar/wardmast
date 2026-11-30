@@ -149,6 +149,32 @@ defmodule WardmastWeb.TaskDetailLiveTest do
       assert html =~ "arb dispatch"
     end
 
+    test "breadcrumb links Board and Tickets separately; the id is the current page", %{
+      conn: conn,
+      ws: ws
+    } do
+      {:ok, task} = Ash.create(Issue, %{title: "crumbs", workspace_id: ws.id})
+
+      {:ok, view, _html} = live_task(conn, ~p"/tasks/#{task.id}")
+
+      assert has_element?(view, "#task-breadcrumb a#task-breadcrumb-board[href='/']", "Board")
+
+      assert has_element?(
+               view,
+               "#task-breadcrumb a#task-breadcrumb-tickets[href='/tasks']",
+               "Tickets"
+             )
+
+      assert has_element?(
+               view,
+               "#task-breadcrumb #task-breadcrumb-current[aria-current='page']",
+               task.id
+             )
+
+      refute has_element?(view, "#task-breadcrumb a", "/")
+      refute has_element?(view, "#task-breadcrumb a#task-breadcrumb-current")
+    end
+
     test "404-ish state when task doesn't exist", %{conn: conn} do
       {:ok, _view, html} = live_task(conn, ~p"/tasks/bdt-doesnotexist")
       assert html =~ "not found"
@@ -1188,7 +1214,7 @@ defmodule WardmastWeb.TaskDetailLiveTest do
 
       {:ok, _view, html} = live_task(conn, ~p"/tasks/#{task.id}")
 
-      assert html =~ "Board / Tickets /"
+      assert html =~ ~s(id="task-breadcrumb")
       assert html =~ task.id
       assert html =~ "Back to board"
       assert html =~ ~s(aria-label="Copy ticket id #{task.id}")
@@ -1545,7 +1571,7 @@ defmodule WardmastWeb.TaskDetailLiveTest do
       assert html =~ "main run line one"
       assert html =~ "main run line two"
       # Still on the task detail page — nothing navigated away.
-      assert html =~ "Board / Tickets /"
+      assert html =~ ~s(id="task-breadcrumb")
 
       # Clicking the open row collapses it.
       html = view |> element(~s([phx-value-run="#{main.id}"])) |> render_click()
@@ -2606,7 +2632,7 @@ defmodule WardmastWeb.TaskDetailLiveTest do
       # The latest round's own run row, expanded in place — no navigation.
       assert html =~ "round 2 reviewer transcript"
       refute html =~ "round 1 reviewer transcript"
-      assert html =~ "Board / Tickets /"
+      assert html =~ ~s(id="task-breadcrumb")
     end
 
     test "the deep link clears a role filter that would be hiding the row",
