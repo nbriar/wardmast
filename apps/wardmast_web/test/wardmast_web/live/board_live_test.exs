@@ -413,6 +413,70 @@ defmodule WardmastWeb.BoardLiveTest do
     end
   end
 
+  describe "a link on a card keeps the board, not the card's ticket navigation" do
+    # LiveView runs the *nearest* `phx-click` to the clicked element, and the
+    # card wrapper's navigates to the ticket. Each link on a card carries its
+    # own empty one (`%JS{}`) so the card's never runs with it. An inline
+    # `onclick="event.stopPropagation()"` is no substitute: the CSP
+    # (`script-src 'self'`) blocks inline handlers in the browser.
+    setup %{ws: ws} do
+      running = working_issue(ws, "pre-review PR open")
+
+      {:ok, _} =
+        Ash.update(
+          running,
+          %{pr_ref: "acme/app#41", merger_url: "https://github.com/acme/app/pull/41"},
+          action: :record_pr
+        )
+
+      {:ok, _pid} = Worker.start(task_id: running.id, repo: "r", workspace_id: ws.id)
+
+      merging = working_issue(ws, "in review")
+      open_pr(ws, merging)
+
+      %{running: running, merging: merging}
+    end
+
+    test "every link on a card is its own nearest phx-click, with no commands", %{conn: conn} do
+      {:ok, _view, html} = live_board(conn)
+
+      links = html |> LazyHTML.from_fragment() |> LazyHTML.query(~s([id^="card-"] a))
+
+      assert Enum.count(links) > 0
+
+      for link <- links do
+        assert LazyHTML.attribute(link, "phx-click") == ["[]"],
+               "card link #{inspect(LazyHTML.attribute(link, "href"))} has no empty phx-click"
+      end
+    end
+
+    test "clicking the PR link follows the link, not the card; clicking the card opens the ticket",
+         %{conn: conn, running: running} do
+      {:ok, view, _html} = live_board(conn)
+
+      # LiveViewTest follows an `<a href>` on click; in the browser the
+      # `target="_blank"` puts it in a new tab and the board stays put. What
+      # matters here is that the card's ticket navigation is not what ran.
+      pr_url = "https://github.com/acme/app/pull/41"
+      pr_link = element(view, ~s([id="card-#{running.id}"] a[data-role="pr-link"]))
+      assert {:error, {:redirect, %{to: ^pr_url}}} = render_click(pr_link)
+
+      # Following the link ended that view in the harness; the card body
+      # itself still opens the ticket.
+      {:ok, view, _html} = live_board(conn)
+      card_path = "/tasks/#{running.id}"
+
+      assert {:error, {:live_redirect, %{to: ^card_path}}} =
+               view |> element(~s([id="card-#{running.id}"])) |> render_click()
+    end
+
+    test "the board renders no inline event handlers, which the CSP would block", %{conn: conn} do
+      {:ok, _view, html} = live_board(conn)
+
+      refute html =~ ~r/\son(click|mousedown|mouseup|keydown|keyup|change|input|submit)=/i
+    end
+  end
+
   describe "In progress column: the activity line links to the worker" do
     test "the activity line is a link to the worker page", %{conn: conn, ws: ws} do
       task = issue(ws, "in flight")

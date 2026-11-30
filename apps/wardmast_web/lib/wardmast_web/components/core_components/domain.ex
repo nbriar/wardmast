@@ -385,9 +385,13 @@ defmodule WardmastWeb.CoreComponents.Domain do
         {render_slot(@parent)}
       </div>
 
+      <%!-- Inside board_live's whole-card `phx-click` navigation: the link's
+           own empty `phx-click` is the nearest binding, so the card's
+           navigation never runs with it (a cmd/ctrl-click included). --%>
       <.link
         :if={@activity && @activity_href}
         navigate={@activity_href}
+        phx-click={%Phoenix.LiveView.JS{}}
         class={[
           "block text-[10.5px] leading-[1.5] font-[family-name:var(--font-mono)] hover:underline",
           task_card_activity_class(@accent)
