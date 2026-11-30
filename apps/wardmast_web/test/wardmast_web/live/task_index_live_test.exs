@@ -23,17 +23,53 @@ defmodule WardmastWeb.TaskIndexLiveTest do
     {:ok, ws: ws}
   end
 
-  test "lists all directives regardless of state", %{conn: conn, ws: ws} do
-    {:ok, _open} = Ash.create(Issue, %{title: "open-directive", workspace_id: ws.id})
-    {:ok, to_close} = Ash.create(Issue, %{title: "closed-directive", workspace_id: ws.id})
-    {:ok, _} = Ash.update(to_close, %{}, action: :close)
+  describe "default view" do
+    test "hides closed tickets and selects the Open tab", %{conn: conn, ws: ws} do
+      {:ok, open} = Ash.create(Issue, %{title: "open-directive", workspace_id: ws.id})
+      {:ok, to_close} = Ash.create(Issue, %{title: "closed-directive", workspace_id: ws.id})
+      {:ok, closed} = Ash.update(to_close, %{}, action: :close)
+      active = ws |> new_issue("active-directive") |> put_state!(:active)
+      verifying = ws |> new_issue("verifying-directive") |> put_state!(:verifying)
 
-    {:ok, _view, html} = live_tasks(conn, ~p"/tasks")
+      {:ok, view, _html} = live_tasks(conn, ~p"/tasks")
 
-    # The index shows EVERYTHING (open + closed), unlike the dashboard.
-    assert html =~ "open-directive"
-    assert html =~ "closed-directive"
-    assert html =~ ~s(id="tasks")
+      assert has_element?(view, ~s(#tasks a[href="/tasks/#{open.id}"]))
+      assert has_element?(view, ~s(#tasks a[href="/tasks/#{active.id}"]))
+      assert has_element?(view, ~s(#tasks a[href="/tasks/#{verifying.id}"]))
+      refute has_element?(view, ~s(#tasks a[href="/tasks/#{closed.id}"]))
+      assert has_element?(view, ~s(#tasks-state-tabs a[aria-current="page"]), "Open")
+    end
+
+    test "the All tab lists every directive, closed included", %{conn: conn, ws: ws} do
+      {:ok, open} = Ash.create(Issue, %{title: "open-directive", workspace_id: ws.id})
+      {:ok, to_close} = Ash.create(Issue, %{title: "closed-directive", workspace_id: ws.id})
+      {:ok, closed} = Ash.update(to_close, %{}, action: :close)
+
+      {:ok, view, _html} = live_tasks(conn, ~p"/tasks?#{%{state: :all}}")
+
+      assert has_element?(view, ~s(#tasks a[href="/tasks/#{open.id}"]))
+      assert has_element?(view, ~s(#tasks a[href="/tasks/#{closed.id}"]))
+      assert has_element?(view, ~s(#tasks-state-tabs a[aria-current="page"]), "All")
+    end
+
+    test "Closed is one click away from the default view", %{conn: conn, ws: ws} do
+      {:ok, to_close} = Ash.create(Issue, %{title: "closed-directive", workspace_id: ws.id})
+      {:ok, closed} = Ash.update(to_close, %{}, action: :close)
+
+      {:ok, view, _html} = live_tasks(conn, ~p"/tasks")
+      refute has_element?(view, ~s(#tasks a[href="/tasks/#{closed.id}"]))
+
+      view |> element("#tasks-state-tabs a", "Closed") |> render_click()
+      assert_patch(view, ~p"/tasks?#{%{page: 1, state: :closed}}")
+      render_async(view, @async_timeout)
+
+      assert has_element?(view, ~s(#tasks a[href="/tasks/#{closed.id}"]))
+    end
+  end
+
+  defp new_issue(ws, title, attrs \\ %{}) do
+    {:ok, issue} = Ash.create(Issue, Map.merge(%{title: title, workspace_id: ws.id}, attrs))
+    issue
   end
 
   describe "review engagements (bd-crk6tb)" do
@@ -154,7 +190,7 @@ defmodule WardmastWeb.TaskIndexLiveTest do
       {:ok, task} = Ash.create(Issue, %{title: "wraps-up", workspace_id: ws.id})
       {:ok, task} = Ash.update(task, %{}, action: :close)
 
-      {:ok, _view, html} = live_tasks(conn, ~p"/tasks")
+      {:ok, _view, html} = live_tasks(conn, ~p"/tasks?#{%{state: :closed}}")
 
       assert row_html(html, task.id) =~ "opacity-[0.62]"
     end
@@ -197,10 +233,21 @@ defmodule WardmastWeb.TaskIndexLiveTest do
   end
 
   describe "filter tabs" do
-    test "one tab per lifecycle state, linking the literal state value", %{conn: conn} do
-      {:ok, _view, html} = live_tasks(conn, ~p"/tasks")
+    test "Open, one tab per lifecycle state, then All, linking the literal state value",
+         %{conn: conn} do
+      {:ok, view, html} = live_tasks(conn, ~p"/tasks")
 
-      assert html =~ "All"
+      labels =
+        html
+        |> LazyHTML.from_document()
+        |> LazyHTML.query("#tasks-state-tabs a")
+        |> Enum.map(&(&1 |> LazyHTML.text() |> String.trim()))
+
+      assert labels == ~w(Open Backlog Queued Active Merging Verifying Closed All)
+
+      # Open is the default, so its link carries no state param; All does.
+      assert has_element?(view, ~s(#tasks-state-tabs a[href="/tasks?page=1"]), "Open")
+      assert html =~ ~r/href="\/tasks\?[^"]*state=all/
 
       for {label, state} <- [
             {"Backlog", "backlog"},
@@ -362,7 +409,7 @@ defmodule WardmastWeb.TaskIndexLiveTest do
       refute html =~ "has-difficulty"
     end
 
-    test "stage filter narrows Backlog (state: :backlog)", %{conn: conn, ws: ws} do
+    test "a legacy ?stage=backlog URL lands on the Backlog tab", %{conn: conn, ws: ws} do
       {:ok, backlog} =
         Ash.create(Issue, %{title: "in-backlog", workspace_id: ws.id, issue_type: :task})
 
@@ -371,13 +418,14 @@ defmodule WardmastWeb.TaskIndexLiveTest do
 
       {:ok, _ready} = Ash.update(ready, %{}, action: :promote_to_ready)
 
-      {:ok, _view, html} = live_tasks(conn, ~p"/tasks?#{%{stage: :backlog}}")
+      {:ok, view, html} = live_tasks(conn, ~p"/tasks?#{%{stage: :backlog}}")
 
       assert html =~ backlog.id
       refute html =~ "in-ready"
+      assert has_element?(view, ~s(#tasks-state-tabs a[aria-current="page"]), "Backlog")
     end
 
-    test "stage filter narrows Ready (state: :queued)", %{conn: conn, ws: ws} do
+    test "a legacy ?stage=ready URL lands on the Queued tab", %{conn: conn, ws: ws} do
       {:ok, _backlog} =
         Ash.create(Issue, %{title: "in-backlog", workspace_id: ws.id, issue_type: :task})
 
@@ -386,10 +434,11 @@ defmodule WardmastWeb.TaskIndexLiveTest do
 
       {:ok, ready} = Ash.update(ready, %{}, action: :promote_to_ready)
 
-      {:ok, _view, html} = live_tasks(conn, ~p"/tasks?#{%{stage: :ready}}")
+      {:ok, view, html} = live_tasks(conn, ~p"/tasks?#{%{stage: :ready}}")
 
       assert html =~ ready.id
       refute html =~ "in-backlog"
+      assert has_element?(view, ~s(#tasks-state-tabs a[aria-current="page"]), "Queued")
     end
 
     test "repo filter narrows to one repo", %{conn: conn, ws: ws} do
@@ -554,7 +603,7 @@ defmodule WardmastWeb.TaskIndexLiveTest do
       assert index_of(html, second.id) < index_of(html, first.id)
     end
 
-    test "sort=updated (default) orders most-recently-updated first", %{conn: conn, ws: ws} do
+    test "sort=updated orders most-recently-updated first", %{conn: conn, ws: ws} do
       {:ok, stale} = Ash.create(Issue, %{title: "stale-task", workspace_id: ws.id})
       {:ok, fresh} = Ash.create(Issue, %{title: "fresh-task", workspace_id: ws.id})
       {:ok, _} = Ash.update(stale, %{title: "stale-task-touched"}, action: :update)
@@ -562,6 +611,74 @@ defmodule WardmastWeb.TaskIndexLiveTest do
       {:ok, _view, html} = live_tasks(conn, ~p"/tasks?#{%{sort: :updated}}")
 
       assert index_of(html, stale.id) < index_of(html, fresh.id)
+    end
+
+    test "the default sort is by status: active, merging, verifying, queued, backlog",
+         %{conn: conn, ws: ws} do
+      # Created in reverse so neither creation nor update order explains the result.
+      backlog = new_issue(ws, "s-backlog")
+      queued = ws |> new_issue("s-queued") |> put_state!(:queued)
+      verifying = ws |> new_issue("s-verifying") |> put_state!(:verifying)
+      merging = ws |> new_issue("s-merging") |> put_state!(:merging)
+      active = ws |> new_issue("s-active") |> put_state!(:active)
+      # Touch the backlog row last, so "last updated" would put it first.
+      {:ok, _} = Ash.update(backlog, %{title: "s-backlog-touched"}, action: :update)
+
+      {:ok, view, html} = live_tasks(conn, ~p"/tasks")
+
+      assert has_element?(view, ~s(#tasks-filter-sort option[value="status"][selected]))
+
+      assert row_order(html) == Enum.map([active, merging, verifying, queued, backlog], & &1.id)
+    end
+
+    test "status sort puts closed last under All", %{conn: conn, ws: ws} do
+      closed = ws |> new_issue("s-closed", %{priority: 0}) |> put_state!(:closed)
+      backlog = new_issue(ws, "s-backlog", %{priority: 4})
+      active = ws |> new_issue("s-active", %{priority: 4}) |> put_state!(:active)
+
+      {:ok, _view, html} = live_tasks(conn, ~p"/tasks?#{%{state: :all}}")
+
+      assert row_order(html) == [active.id, backlog.id, closed.id]
+    end
+
+    test "within a status, P0 comes before P4, then the most recently updated",
+         %{conn: conn, ws: ws} do
+      p3_old = new_issue(ws, "p3-old", %{priority: 3})
+      p3_new = new_issue(ws, "p3-new", %{priority: 3})
+      p0 = new_issue(ws, "p0", %{priority: 0})
+      {:ok, p3_new} = Ash.update(p3_new, %{title: "p3-new-touched"}, action: :update)
+
+      {:ok, _view, html} = live_tasks(conn, ~p"/tasks")
+
+      assert row_order(html) == [p0.id, p3_new.id, p3_old.id]
+    end
+
+    test "status order holds across pages (sorted in the query, not per page)",
+         %{conn: conn, ws: ws} do
+      # The active ticket is the stalest row: last-updated order would put it
+      # on page 2.
+      active = ws |> new_issue("stale-but-active") |> put_state!(:active)
+
+      for n <- 1..30, do: new_issue(ws, "backlog-#{n}")
+
+      {:ok, view, html} = live_tasks(conn, ~p"/tasks")
+      assert List.first(row_order(html)) == active.id
+
+      {:ok, _view, html2} = live_tasks(conn, ~p"/tasks?#{%{page: 2}}")
+      refute html2 =~ active.id
+      assert length(row_order(html2)) == 6
+
+      {:ok, _view, by_updated} = live_tasks(conn, ~p"/tasks?#{%{sort: :updated, page: 2}}")
+      assert by_updated =~ active.id
+      assert has_element?(view, "span", "1 / 2")
+    end
+
+    defp row_order(html) do
+      html
+      |> LazyHTML.from_document()
+      |> LazyHTML.query("#tasks li a[href^='/tasks/']")
+      |> Enum.flat_map(&LazyHTML.attribute(&1, "href"))
+      |> Enum.map(&String.replace_prefix(&1, "/tasks/", ""))
     end
 
     defp index_of(html, needle) do
@@ -600,6 +717,55 @@ defmodule WardmastWeb.TaskIndexLiveTest do
       # Simulate a reload with the exact same URL.
       {:ok, _view2, html2} = live_tasks(conn, ~p"/tasks?#{params}")
       assert html2 =~ target.id
+    end
+
+    test "the form's filters and sort land in the URL, and a reload restores them",
+         %{conn: conn, ws: ws} do
+      target = new_issue(ws, "round-trip-bug", %{issue_type: :bug, priority: 1})
+      _other = new_issue(ws, "not-a-bug", %{issue_type: :chore, priority: 1})
+
+      {:ok, view, _html} = live_tasks(conn, ~p"/tasks?#{%{state: :backlog}}")
+
+      view
+      |> form("#tasks-filter-form", %{"type" => "bug", "priority" => "1", "sort" => "updated"})
+      |> render_change()
+
+      path = assert_patch(view)
+      uri = URI.parse(path)
+
+      assert URI.decode_query(uri.query) == %{
+               "page" => "1",
+               "priority" => "1",
+               "sort" => "updated",
+               "state" => "backlog",
+               "type" => "bug"
+             }
+
+      {:ok, view2, html2} = live_tasks(conn, path)
+      assert html2 =~ target.id
+      refute html2 =~ "not-a-bug"
+      assert has_element?(view2, ~s(#tasks-filter-type option[value="bug"][selected]))
+      assert has_element?(view2, ~s(#tasks-filter-priority option[value="1"][selected]))
+      assert has_element?(view2, ~s(#tasks-filter-sort option[value="updated"][selected]))
+      assert has_element?(view2, ~s(#tasks-state-tabs a[aria-current="page"]), "Backlog")
+      assert has_element?(view2, "#tasks-chip-type")
+      assert has_element?(view2, "#tasks-chip-priority")
+    end
+
+    test "a search typed into the box round-trips through the URL", %{conn: conn, ws: ws} do
+      target = new_issue(ws, "needle in the haystack")
+      _other = new_issue(ws, "just hay")
+
+      {:ok, view, _html} = live_tasks(conn, ~p"/tasks")
+
+      view |> form("#tasks-filter-form", %{"q" => "needle"}) |> render_change()
+      path = assert_patch(view, ~p"/tasks?#{%{page: 1, q: "needle"}}")
+
+      {:ok, view2, html2} = live_tasks(conn, path)
+      assert html2 =~ target.id
+      refute html2 =~ "just hay"
+      assert has_element?(view2, ~s(#tasks-search[value="needle"]))
+      assert has_element?(view2, "#tasks-chip-q", "needle")
     end
 
     test "changing a filter resets the page to 1", %{conn: conn, ws: ws} do
@@ -663,6 +829,63 @@ defmodule WardmastWeb.TaskIndexLiveTest do
       refute html =~ ~s(id="tasks-clear-filters")
     end
 
+    test "no chips and no clear control when nothing is filtered", %{conn: conn} do
+      {:ok, view, _html} = live_tasks(conn, ~p"/tasks")
+
+      refute has_element?(view, "#tasks-active-filters")
+      refute has_element?(view, "#tasks-clear-filters")
+    end
+
+    test "each active filter shows as a chip whose × removes only that filter",
+         %{conn: conn, ws: ws} do
+      target = new_issue(ws, "bug-p1", %{issue_type: :bug, priority: 1, difficulty: 2})
+      other_priority = new_issue(ws, "bug-p3", %{issue_type: :bug, priority: 3, difficulty: 2})
+
+      params = %{state: :backlog, type: :bug, priority: 1, difficulty: 2, sort: :updated}
+      {:ok, view, html} = live_tasks(conn, ~p"/tasks?#{params}")
+
+      assert html =~ target.id
+      refute html =~ other_priority.id
+
+      assert has_element?(view, "#tasks-chip-type", "Bug")
+      assert has_element?(view, "#tasks-chip-priority", "P1")
+      assert has_element?(view, "#tasks-chip-difficulty", "D2")
+      # State has its tabs and sort is not a filter: neither is a chip.
+      refute has_element?(view, "#tasks-chip-state")
+      refute has_element?(view, "#tasks-chip-sort")
+
+      view |> element("#tasks-chip-priority") |> render_click()
+
+      assert_patch(
+        view,
+        ~p"/tasks?#{%{page: 1, state: :backlog, type: :bug, difficulty: 2, sort: :updated}}"
+      )
+
+      html = render_async(view, @async_timeout)
+      assert html =~ target.id
+      assert html =~ other_priority.id
+      refute has_element?(view, "#tasks-chip-priority")
+      assert has_element?(view, "#tasks-chip-type")
+    end
+
+    test "Clear all drops every filter but keeps the state tab and sort",
+         %{conn: conn, ws: ws} do
+      _bug = new_issue(ws, "a-bug", %{issue_type: :bug})
+      chore = new_issue(ws, "a-chore", %{issue_type: :chore})
+
+      {:ok, view, html} =
+        live_tasks(conn, ~p"/tasks?#{%{state: :backlog, type: :bug, q: "a-", sort: :created}}")
+
+      refute html =~ chore.id
+
+      view |> element("#tasks-clear-filters") |> render_click()
+      assert_patch(view, ~p"/tasks?#{%{page: 1, state: :backlog, sort: :created}}")
+
+      html = render_async(view, @async_timeout)
+      assert html =~ chore.id
+      refute has_element?(view, "#tasks-active-filters")
+    end
+
     test "the empty state names the active filters", %{conn: conn, ws: ws} do
       {:ok, _task} = Ash.create(Issue, %{title: "present", workspace_id: ws.id, priority: 2})
 
@@ -670,6 +893,61 @@ defmodule WardmastWeb.TaskIndexLiveTest do
 
       assert html =~ ~s(id="tasks-empty")
       assert html =~ "priority: P0"
+      assert html =~ ~s(id="tasks-empty-clear-filters")
+    end
+  end
+
+  describe "more filters disclosure" do
+    test "difficulty, repo and parent sit behind a closed More filters panel by default",
+         %{conn: conn} do
+      {:ok, view, _html} = live_tasks(conn, ~p"/tasks")
+
+      assert has_element?(view, ~s(#tasks-more-filters[data-open="false"].hidden))
+      assert has_element?(view, "#tasks-more-filters #tasks-filter-difficulty")
+      assert has_element?(view, "#tasks-more-filters #tasks-filter-repo")
+      assert has_element?(view, "#tasks-more-filters #tasks-filter-epic")
+      assert has_element?(view, ~s(#tasks-more-filters-toggle[aria-expanded="false"]))
+
+      # The primary filters stay visible outside the panel.
+      refute has_element?(view, "#tasks-more-filters #tasks-filter-type")
+      refute has_element?(view, "#tasks-more-filters #tasks-filter-priority")
+      refute has_element?(view, "#tasks-more-filters #tasks-filter-workspace")
+    end
+
+    test "the toggle opens and closes the panel", %{conn: conn} do
+      {:ok, view, _html} = live_tasks(conn, ~p"/tasks")
+
+      view |> element("#tasks-more-filters-toggle") |> render_click()
+      assert has_element?(view, ~s(#tasks-more-filters[data-open="true"]))
+      refute has_element?(view, "#tasks-more-filters.hidden")
+      assert has_element?(view, ~s(#tasks-more-filters-toggle[aria-expanded="true"]))
+
+      view |> element("#tasks-more-filters-toggle") |> render_click()
+      assert has_element?(view, ~s(#tasks-more-filters[data-open="false"].hidden))
+    end
+
+    test "the panel opens itself and counts when one of its filters is set",
+         %{conn: conn} do
+      {:ok, view, _html} = live_tasks(conn, ~p"/tasks?#{%{repo: "org/tonic", difficulty: 3}}")
+
+      assert has_element?(view, ~s(#tasks-more-filters[data-open="true"]))
+      assert has_element?(view, "#tasks-more-filters-count", "2")
+    end
+
+    test "a hidden filter survives a change to a visible one", %{conn: conn, ws: ws} do
+      hard_bug = new_issue(ws, "hard-bug", %{issue_type: :bug, difficulty: 4})
+      _easy_bug = new_issue(ws, "easy-bug", %{issue_type: :bug, difficulty: 1})
+
+      {:ok, view, _html} = live_tasks(conn, ~p"/tasks?#{%{difficulty: 4}}")
+      # Close the panel; the difficulty select is still in the form.
+      view |> element("#tasks-more-filters-toggle") |> render_click()
+
+      view |> form("#tasks-filter-form", %{"type" => "bug"}) |> render_change()
+      assert_patch(view, ~p"/tasks?#{%{page: 1, type: :bug, difficulty: 4}}")
+
+      html = render_async(view, @async_timeout)
+      assert html =~ hard_bug.id
+      refute html =~ "easy-bug"
     end
   end
 

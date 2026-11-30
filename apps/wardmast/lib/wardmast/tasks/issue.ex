@@ -2319,6 +2319,26 @@ defmodule Wardmast.Tasks.Issue do
               expr(if(review_only == true and not is_nil(source_pr), do: true, else: false)) do
       public? true
     end
+
+    # Queue-scanning order for the `/tasks` index's default "Status" sort:
+    # work in flight first (active, merging, verifying), then what's next
+    # (queued), then the backlog, then closed. An expression calculation, so
+    # `Ash.Query.sort(state_rank: :asc)` sorts in SQL and stays correct under
+    # LIMIT/OFFSET paging.
+    calculate :state_rank,
+              :integer,
+              expr(
+                cond do
+                  state == :active -> 0
+                  state == :merging -> 1
+                  state == :verifying -> 2
+                  state == :queued -> 3
+                  state == :backlog -> 4
+                  true -> 5
+                end
+              ) do
+      public? true
+    end
   end
 
   @doc """
