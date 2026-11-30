@@ -6325,6 +6325,10 @@ defmodule Wardmast.Worker.ReviewGateTest do
       # the same PR.
       {:ok, reloaded} = Ash.get(Issue, task.id)
       assert reloaded.pr_ref == "acme/repo#88"
+
+      # Its URL goes on the ticket with it, so the board links the PR while it
+      # waits on review and CI, not only once it is handed off for merge.
+      assert reloaded.merger_url == "https://stub.example/mr/acme/repo#88"
     end
 
     test "APPROVE after a pre-opened PR still merges the same PR", %{repo: repo} do

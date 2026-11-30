@@ -11360,7 +11360,10 @@ defmodule Wardmast.Worker do
         case safe_open(adapter, branch, title, description, open_opts, open_retry_opts(state)) do
           {:ok, mr_ref} ->
             merger_url = safe_link_for(adapter, mr_ref)
-            record_pr_ref_on_task(state, mr_ref)
+            # The URL goes on the ticket with the ref, so the PR is a link on
+            # the board from the moment it opens, not only once it is handed
+            # to its Watchdog (`finalize_opened_mr/5`).
+            record_pr_ref_on_task(state, mr_ref, :pre_review, merger_url: merger_url)
             record_mr_ref_on_run(state, mr_ref, merger_url)
             sync_tracker_pr_opened(state, mr_ref, merger_url)
             {:ok, mr_ref}
@@ -11495,8 +11498,6 @@ defmodule Wardmast.Worker do
   # it), and `:engagement` for a review-only engagement's PR, whose ticket
   # never enters Merging (bd-cw3w9p). `opts` rides along on the same write
   # (bd-741sid): `:merger_url` and the Watchdog's `:merge_watch` lane.
-  defp record_pr_ref_on_task(state, mr_ref, moment \\ :pre_review, opts \\ [])
-
   defp record_pr_ref_on_task(%State{task_id: task_id}, mr_ref, moment, opts)
        when is_binary(mr_ref) and mr_ref != "" do
     case write_pr_ref(task_id, mr_ref, moment, opts) do

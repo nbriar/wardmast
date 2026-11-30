@@ -208,6 +208,11 @@ defmodule Wardmast.Board.Snapshot do
     # that can't answer passes nothing, and no card flags.
     over_budget = over_budget_set(Map.get(input, :over_budget))
 
+    # The forge link for a card whose ticket has a PR but no stored
+    # `merger_url` (`pr_links/1`, id => url). An input for the same reason:
+    # building it reads the workspace's merge config.
+    pr_links = Map.get(input, :pr_links) || %{}
+
     issues_by_id = Map.new(issues, &{&1.id, &1})
     # Edge endpoints outside `issues` (long-closed): resolve parent chips only.
     ref_by_id = Map.new(Map.get(input, :ref_issues, []), &{&1.id, &1})
@@ -293,6 +298,7 @@ defmodule Wardmast.Board.Snapshot do
       |> Enum.map(&with_view(&1, views))
       |> with_parents(parents)
       |> with_over_budget(budget)
+      |> with_pr_links(pr_links)
     end
 
     board = %{
@@ -544,6 +550,7 @@ defmodule Wardmast.Board.Snapshot do
           ticket_guardrail_holds(workspace, issues, opts)
         end),
       card_ci: Keyword.get_lazy(opts, :card_ci, fn -> ticket_ci_holds(issues, opts) end),
+      pr_links: Keyword.get_lazy(opts, :pr_links, fn -> pr_links(issues) end),
       card_pair: Keyword.get_lazy(opts, :card_pair, fn -> ticket_pair_holds(issues) end),
       card_target_red:
         Keyword.get_lazy(opts, :card_target_red, fn -> ticket_target_red_holds(issues, opts) end),
@@ -1646,6 +1653,7 @@ defmodule Wardmast.Board.Snapshot do
         difficulty: Map.get(issue, :difficulty),
         workspace_id: Map.get(issue, :workspace_id),
         mr_ref: Map.get(issue, :pr_ref),
+        merger_url: Map.get(issue, :merger_url),
         since: awaiting_since(issue)
       }
     end)
@@ -2295,6 +2303,55 @@ defmodule Wardmast.Board.Snapshot do
   rescue
     _ -> nil
   end
+
+  # A card's PR is a link whenever the ticket has one, not only once its URL
+  # was stored: a ticket can carry `pr_ref` without `merger_url` (a pre-review
+  # open recorded only the ref until it was handed to its Watchdog, and other
+  # writers still do). Build the link from the ref with the repo's forge, the
+  # way the ticket page does (`Wardmast.Mergers.link_for_workspace/3`). Only a
+  # real URL counts: the GitHub adapter's `owner/repo` placeholder for a bare
+  # ref with no slug is no link at all. Best-effort, like the holds above.
+  defp pr_links(issues) do
+    issues
+    |> Enum.filter(&(present?(Map.get(&1, :pr_ref)) and not present?(Map.get(&1, :merger_url))))
+    |> Enum.group_by(&Map.get(&1, :workspace_id))
+    |> Enum.flat_map(fn {workspace_id, group} ->
+      case safe_workspace(workspace_id) do
+        nil ->
+          []
+
+        workspace ->
+          for issue <- group, url <- [pr_link(workspace, issue)], url, do: {issue.id, url}
+      end
+    end)
+    |> Map.new()
+  rescue
+    _ -> %{}
+  end
+
+  defp pr_link(workspace, issue) do
+    case Wardmast.Mergers.link_for_workspace(workspace, issue.pr_ref, Map.get(issue, :repo)) do
+      "http" <> _ = url -> if String.contains?(url, "/owner/repo/"), do: nil, else: url
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  end
+
+  defp with_pr_links(cards, links) when map_size(links) == 0, do: cards
+
+  defp with_pr_links(cards, links) do
+    Enum.map(cards, fn card ->
+      with true <- present?(card[:mr_ref]) and not present?(card[:merger_url]),
+           {:ok, url} <- Map.fetch(links, card.id) do
+        Map.put(card, :merger_url, url)
+      else
+        _ -> card
+      end
+    end)
+  end
+
+  defp present?(value), do: is_binary(value) and value != ""
 
   defp safe_workspace(%Wardmast.Tasks.Workspace{} = ws), do: ws
 
