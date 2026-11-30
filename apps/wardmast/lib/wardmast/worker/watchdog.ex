@@ -2899,29 +2899,61 @@ defmodule Wardmast.Worker.Watchdog do
   # covers the fleet-authored-PR case (handled by `handle_nonauthor_approval/2`),
   # which classifies as pending on the forge yet still routes here via
   # `effective_outcome/2`. Both already page the coordinator, so suppress the
-  # duplicate here. Self-latched on `approved_merge_notified` so it fires once.
-  defp maybe_notify_awaiting_manual_merge(%{approved_merge_notified: true} = state, _result),
-    do: state
-
+  # duplicate here. Self-latched on `approved_merge_notified` so it fires once
+  # per stay in Merging.
   defp maybe_notify_awaiting_manual_merge(state, result) do
-    if awaiting_manual_merge?(state, result) do
-      safe(fn ->
-        Wardmast.Messages.CoordinatorNotifier.approved_awaiting_merge(
-          snapshot(state),
-          state.mr_ref,
-          state.via_review_gate
-        )
-      end)
+    cond do
+      # A fix or conflict pass has the ticket back at work: the PR is not the
+      # merge path's right now (and a conflicting PR cannot be merged), so the
+      # prompt waits for the pass to take the ticket back to Merging. The latch
+      # is reopened: `open_pr` clears the attention, and the first approved
+      # poll after it pages again.
+      pass_in_flight?(state) ->
+        %{state | approved_merge_notified: false}
 
-      %{state | approved_merge_notified: true}
-    else
-      state
+      state.approved_merge_notified ->
+        state
+
+      awaiting_manual_merge?(state, result) ->
+        notify_awaiting_manual_merge(state)
+
+      true ->
+        state
     end
+  end
+
+  defp notify_awaiting_manual_merge(state) do
+    safe(fn ->
+      Wardmast.Messages.CoordinatorNotifier.approved_awaiting_merge(
+        snapshot(state),
+        state.mr_ref,
+        state.via_review_gate
+      )
+    end)
+
+    %{state | approved_merge_notified: true}
   end
 
   defp awaiting_manual_merge?(state, result) do
     effective_block_reason(state, result) == nil and
       block_reason(result) != :needs_nonauthor_approval
+  end
+
+  # A fix or conflict pass is queued or running for the ticket: this Watchdog's
+  # own resolver or queued pass, or — however it was started — a live worker
+  # under the ticket id in a pass role (since bd-741sid a pass registers under
+  # the ticket id). The ticket row's `:active` alone is not a pass: a
+  # review-only Watchdog watches a PR whose ticket is still at work.
+  @pass_roles [:fix_pass, :conflict_resolver]
+
+  defp pass_in_flight?(%{conflict_resolving: true}), do: true
+  defp pass_in_flight?(%{pass_queued: kind}) when not is_nil(kind), do: true
+
+  defp pass_in_flight?(%{task_id: task_id}) do
+    case safe_value(fn -> Wardmast.Worker.state(task_id) end) do
+      %{outcome: nil, meta: %{role: role}} -> role in @pass_roles
+      _ -> false
+    end
   end
 
   # Fire the approved-but-parked tracker hook. Best-effort + loud-on-failure

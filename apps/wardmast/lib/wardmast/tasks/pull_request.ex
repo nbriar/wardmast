@@ -582,7 +582,16 @@ defmodule Wardmast.Tasks.PullRequest do
     end
   end
 
-  defp returnable?(%Issue{state: :active, attention_cause: nil, pr_ref: ref}), do: present?(ref)
+  # `awaiting_manual_merge` is a merge-path cause, not a reason to hold the
+  # ticket at work: a Watchdog that saw the PR approved while the pass ran
+  # raised it, and going back to Merging is where it belongs. `open_pr` clears
+  # it; the Watchdog pages again once the PR is mergeable from Merging.
+  @merge_path_causes [nil, :awaiting_manual_merge]
+
+  defp returnable?(%Issue{state: :active, attention_cause: cause, pr_ref: ref})
+       when cause in @merge_path_causes,
+       do: present?(ref)
+
   defp returnable?(_), do: false
 
   @doc """
