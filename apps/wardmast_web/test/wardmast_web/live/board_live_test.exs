@@ -780,6 +780,61 @@ defmodule WardmastWeb.BoardLiveTest do
     end
   end
 
+  describe "the PR chip links whenever the ticket has a PR" do
+    # A ticket can carry `pr_ref` without `merger_url` (a pre-review open used to
+    # record only the ref; other writers still do). The chip still links: the
+    # board builds the URL from the ref with the repo's forge, as the ticket
+    # page does.
+    setup do
+      {:ok, gh_ws} =
+        Ash.create(Workspace, %{
+          name: "board-gh-#{System.unique_integer([:positive])}",
+          prefix: "gh",
+          config: %{"merge" => %{"strategy" => "github", "config" => %{}}}
+        })
+
+      %{gh_ws: gh_ws}
+    end
+
+    test "an In progress PR waiting on CI with no stored URL still links", %{
+      conn: conn,
+      gh_ws: gh_ws
+    } do
+      task = working_issue(gh_ws, "waiting on CI")
+      {:ok, _} = Issue.pr_opened(task.id, "acme/app#6544", transition: false)
+      assert Ash.get!(Issue, task.id).merger_url in [nil, ""]
+
+      {:ok, _pid} = Worker.start(task_id: task.id, repo: "r", workspace_id: gh_ws.id)
+
+      {:ok, view, _html} = live_board(conn)
+
+      assert has_element?(
+               view,
+               ~s(#board-column-in_progress [id="card-#{task.id}"] a[data-role="pr-link"][href="https://github.com/acme/app/pull/6544"][target="_blank"]),
+               "#6544"
+             )
+    end
+
+    test "a stored URL is used as is", %{conn: conn, gh_ws: gh_ws} do
+      task = working_issue(gh_ws, "stored url")
+
+      {:ok, _} =
+        Issue.pr_opened(task.id, "acme/app#7",
+          merger_url: "https://forge.test/acme/app/pull/7",
+          transition: false
+        )
+
+      {:ok, _pid} = Worker.start(task_id: task.id, repo: "r", workspace_id: gh_ws.id)
+
+      {:ok, view, _html} = live_board(conn)
+
+      assert has_element?(
+               view,
+               ~s([id="card-#{task.id}"] a[data-role="pr-link"][href="https://forge.test/acme/app/pull/7"])
+             )
+    end
+  end
+
   describe "In progress column rendering" do
     # The compact status row: once work is running, difficulty says little
     # and the card leaves it to the ticket page. Ready still shows it.
