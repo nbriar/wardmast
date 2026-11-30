@@ -4,14 +4,20 @@ defmodule WardmastWeb.TaskIndexLive do
   (`Issue.engagement?`) are not directives and are never listed — they live on
   `/reviews`; `/tasks/:id` still resolves one.
 
-  Lists all directives with a lifecycle-state filter (all / backlog / queued /
-  active / merging / verifying / closed), a text search, and a combinable set of
-  filters (workspace, type, priority, difficulty, backlog/ready stage, repo,
-  parent epic), paginated with offset/limit and sortable by updated / created
-  / priority / difficulty. Every bit of that state — search, filters, sort,
-  page — round-trips through the URL query string via `push_patch`, so a
-  filtered view is shareable and survives reload. Re-renders live on
-  `:task_lifecycle` events so a transition shows up without a refresh.
+  Lists directives under one lifecycle-state tab (open — the default, every
+  state but closed — then backlog / queued / active / merging / verifying /
+  closed / all), a text search, and a combinable set of filters (workspace,
+  type, priority up front; difficulty, repo, parent epic behind "More
+  filters"), paginated with offset/limit. The default sort is by status —
+  active, merging, verifying, queued, backlog, closed (`Issue.state_rank`),
+  then priority, then most recently updated — and updated / created /
+  priority / difficulty stay selectable. Every active filter shows as a
+  removable chip, with a "Clear all". Every bit of that state — tab, search,
+  filters, sort, page — round-trips through the URL query string via
+  `push_patch`, so a filtered view is shareable and survives reload. The old
+  `stage=backlog|ready` param still resolves to the matching state tab.
+  Re-renders live on `:task_lifecycle` events so a transition shows up
+  without a refresh.
 
   The "New ticket" action navigates to the standalone `/tasks/new` create
   screen (`WardmastWeb.TaskNewLive`) rather than opening an inline form here.
@@ -39,15 +45,19 @@ defmodule WardmastWeb.TaskIndexLive do
 
   @tasks_topic "tasks"
 
-  # One tab per lifecycle state (`Lifecycle.states/0`), in lifecycle order.
+  # "Open" (every state but closed, the default) first, then one tab per
+  # lifecycle state (`Lifecycle.states/0`) in lifecycle order, then "All".
   # The value is the literal state — it is what lands in the URL and the
-  # query filter.
+  # query filter. State is chosen here and nowhere else.
   @state_values Enum.map(Lifecycle.states(), &Atom.to_string/1)
-  @filter_tabs [%{label: "All", value: "all"}] ++
-                 Enum.map(@state_values, &%{label: String.capitalize(&1), value: &1})
+  @filter_tabs [%{label: "Open", value: "open"}] ++
+                 Enum.map(@state_values, &%{label: String.capitalize(&1), value: &1}) ++
+                 [%{label: "All", value: "all"}]
 
-  @sorts ~w(updated created priority difficulty)a
+  @sorts ~w(status updated created priority difficulty)a
+  @sort_values Enum.map(@sorts, &Atom.to_string/1)
   @sort_labels %{
+    status: "Status",
     updated: "Last updated",
     created: "Newest first",
     priority: "Priority",
@@ -59,17 +69,23 @@ defmodule WardmastWeb.TaskIndexLive do
   @difficulties 0..5
 
   @default_filters %{
-    state: :all,
+    state: :open,
     q: "",
     workspace: nil,
     type: nil,
     priority: nil,
     difficulty: nil,
-    stage: nil,
     repo: nil,
     epic: nil,
-    sort: :updated
+    sort: :status
   }
+
+  # Filters behind the "More filters" disclosure. The panel opens itself
+  # whenever one of them is set, so an active filter is never hidden.
+  @more_filter_keys [:difficulty, :repo, :epic]
+  # Every filter that shows as a removable chip, in display order. State has
+  # the tabs and sort is not a filter, so neither is a chip.
+  @chip_keys [:q, :workspace, :type, :priority, :difficulty, :repo, :epic]
 
   @impl true
   def mount(_params, _session, socket) do
@@ -91,6 +107,7 @@ defmodule WardmastWeb.TaskIndexLive do
       |> assign(:epics, [])
       |> assign(:repos, [])
       |> assign(:filter_options_loaded?, false)
+      |> assign(:more_filters_open?, false)
       |> assign(:filter_options_error, nil)
       |> assign(:tasks, [])
       |> assign(:page, 1)
@@ -114,7 +131,12 @@ defmodule WardmastWeb.TaskIndexLive do
     socket =
       socket
       |> assign(:f, filters)
+      |> assign(:form, to_form(filter_form_params(filters)))
       |> assign(:page, page)
+      |> assign(
+        :more_filters_open?,
+        socket.assigns.more_filters_open? or more_filters_set?(filters)
+      )
 
     socket = if connected?(socket), do: fetch_tasks(socket), else: socket
 
@@ -125,6 +147,10 @@ defmodule WardmastWeb.TaskIndexLive do
   def handle_event("filter", params, socket) do
     params = Map.put(params, "state", Atom.to_string(socket.assigns.f.state))
     {:noreply, push_patch(socket, to: task_path(parse_filters(params), 1))}
+  end
+
+  def handle_event("toggle_more_filters", _params, socket) do
+    {:noreply, update(socket, :more_filters_open?, &(not &1))}
   end
 
   def handle_event("retry_filter_options", _params, socket) do
@@ -277,7 +303,6 @@ defmodule WardmastWeb.TaskIndexLive do
       |> filter_by_type(f.type)
       |> filter_by_priority(f.priority)
       |> filter_by_difficulty(f.difficulty)
-      |> filter_by_stage(f.stage)
       |> filter_by_repo(f.repo)
       |> filter_by_epic(f.epic)
       |> sort_by(f.sort)
@@ -310,6 +335,7 @@ defmodule WardmastWeb.TaskIndexLive do
   # ---- query filters ----
 
   defp filter_by_state(query, :all), do: query
+  defp filter_by_state(query, :open), do: Ash.Query.filter(query, state != :closed)
   defp filter_by_state(query, state), do: Ash.Query.filter(query, state == ^state)
 
   defp filter_by_query(query, ""), do: query
@@ -348,10 +374,6 @@ defmodule WardmastWeb.TaskIndexLive do
   defp filter_by_difficulty(query, :none), do: Ash.Query.filter(query, is_nil(difficulty))
   defp filter_by_difficulty(query, d), do: Ash.Query.filter(query, difficulty == ^d)
 
-  defp filter_by_stage(query, nil), do: query
-  defp filter_by_stage(query, :backlog), do: Ash.Query.filter(query, state == :backlog)
-  defp filter_by_stage(query, :ready), do: Ash.Query.filter(query, state == :queued)
-
   defp filter_by_repo(query, nil), do: query
   defp filter_by_repo(query, repo), do: Ash.Query.filter(query, repo == ^repo)
 
@@ -388,6 +410,12 @@ defmodule WardmastWeb.TaskIndexLive do
     |> Enum.map(& &1.to_issue_id)
   end
 
+  # Queue order: in-flight work first (`Issue.state_rank`), then P0 before
+  # P4, then the most recently touched. All three are SQL sorts, so paging
+  # never reorders across a page boundary.
+  defp sort_by(query, :status),
+    do: Ash.Query.sort(query, state_rank: :asc, priority: :asc, updated_at: :desc)
+
   defp sort_by(query, :updated), do: Ash.Query.sort(query, updated_at: :desc)
   defp sort_by(query, :created), do: Ash.Query.sort(query, created_at: :desc)
   defp sort_by(query, :priority), do: Ash.Query.sort(query, priority: :asc)
@@ -403,15 +431,20 @@ defmodule WardmastWeb.TaskIndexLive do
       type: parse_type(params),
       priority: parse_priority(params),
       difficulty: parse_difficulty(params),
-      stage: parse_stage(params),
       repo: parse_present_string(params, "repo"),
       epic: parse_epic(params),
       sort: parse_sort(params)
     }
   end
 
-  defp parse_state(%{"state" => s}) when s in @state_values, do: String.to_existing_atom(s)
-  defp parse_state(_), do: :all
+  defp parse_state(%{"state" => s}) when s in ["open", "all" | @state_values],
+    do: String.to_existing_atom(s)
+
+  # The retired "Backlog + Ready" stage select: an old bookmarked
+  # `?stage=` still lands on the matching state tab.
+  defp parse_state(%{"stage" => "backlog"}), do: :backlog
+  defp parse_state(%{"stage" => "ready"}), do: :queued
+  defp parse_state(_), do: :open
 
   defp parse_q(%{"q" => q}) when is_binary(q), do: String.trim(q)
   defp parse_q(_), do: ""
@@ -454,16 +487,11 @@ defmodule WardmastWeb.TaskIndexLive do
     end
   end
 
-  defp parse_stage(%{"stage" => s}) when s in ~w(backlog ready), do: String.to_existing_atom(s)
-  defp parse_stage(_), do: nil
-
   defp parse_epic(%{"epic" => "none"}), do: :none
   defp parse_epic(params), do: parse_present_string(params, "epic")
 
-  defp parse_sort(%{"sort" => s}) when s in ~w(updated created priority difficulty),
-    do: String.to_existing_atom(s)
-
-  defp parse_sort(_), do: :updated
+  defp parse_sort(%{"sort" => s}) when s in @sort_values, do: String.to_existing_atom(s)
+  defp parse_sort(_), do: :status
 
   # ---- routes ----
 
@@ -475,7 +503,6 @@ defmodule WardmastWeb.TaskIndexLive do
     |> put_param(:type, f.type, @default_filters.type)
     |> put_param(:priority, f.priority, @default_filters.priority)
     |> put_param(:difficulty, f.difficulty, @default_filters.difficulty)
-    |> put_param(:stage, f.stage, @default_filters.stage)
     |> put_param(:repo, f.repo, @default_filters.repo)
     |> put_param(:epic, f.epic, @default_filters.epic)
     |> put_param(:sort, f.sort, @default_filters.sort)
@@ -486,30 +513,55 @@ defmodule WardmastWeb.TaskIndexLive do
   defp put_param(params, _key, default, default), do: params
   defp put_param(params, key, value, _default), do: Map.put(params, key, value)
 
-  # ---- active-filter summary ----
+  # ---- form params / chips ----
 
-  defp active_filter_summary(f, workspaces) do
-    [
-      f.state != :all && "state: #{f.state}",
-      f.q != "" && "search: #{f.q}",
-      f.workspace && "workspace: #{workspace_name(workspaces, f.workspace)}",
-      f.type && "type: #{f.type}",
-      f.priority && "priority: P#{f.priority}",
-      difficulty_filter_label(f.difficulty),
-      f.stage && "stage: #{f.stage}",
-      f.repo && "repo: #{f.repo}",
-      epic_filter_label(f.epic)
-    ]
-    |> Enum.filter(& &1)
+  # The filter form's values, as strings — what `to_form/2` and the selects
+  # expect. State is not in the form: the tabs own it.
+  defp filter_form_params(f) do
+    %{
+      "q" => f.q,
+      "workspace" => f.workspace || "",
+      "type" => if(f.type, do: Atom.to_string(f.type), else: ""),
+      "priority" => if(f.priority, do: Integer.to_string(f.priority), else: ""),
+      "difficulty" => difficulty_select_value(f.difficulty),
+      "repo" => f.repo || "",
+      "epic" => epic_select_value(f.epic),
+      "sort" => Atom.to_string(f.sort)
+    }
   end
 
-  defp difficulty_filter_label(:none), do: "difficulty: unrated"
-  defp difficulty_filter_label(d) when is_integer(d), do: "difficulty: D#{d}"
-  defp difficulty_filter_label(_), do: nil
+  defp more_filters_set?(f), do: Enum.any?(@more_filter_keys, &(Map.fetch!(f, &1) != nil))
 
-  defp epic_filter_label(:none), do: "parent: none"
-  defp epic_filter_label(e) when is_binary(e), do: "parent: #{e}"
-  defp epic_filter_label(_), do: nil
+  defp more_filters_count(f), do: Enum.count(@more_filter_keys, &(Map.fetch!(f, &1) != nil))
+
+  # `[{key, label, value}]` for every filter set away from its default.
+  defp active_chips(f, workspaces, epics) do
+    for key <- @chip_keys,
+        value <- [Map.fetch!(f, key)],
+        value != Map.fetch!(@default_filters, key) do
+      {key, chip_label(key), chip_value(key, value, workspaces, epics)}
+    end
+  end
+
+  defp chip_label(:q), do: "search"
+  defp chip_label(:epic), do: "parent"
+  defp chip_label(key), do: Atom.to_string(key)
+
+  defp chip_value(:q, q, _ws, _epics), do: ~s("#{q}")
+  defp chip_value(:workspace, id, ws, _epics), do: workspace_name(ws, id)
+  defp chip_value(:type, type, _ws, _epics), do: Phoenix.Naming.humanize(type)
+  defp chip_value(:priority, p, _ws, _epics), do: "P#{p}"
+  defp chip_value(:difficulty, :none, _ws, _epics), do: "unrated"
+  defp chip_value(:difficulty, d, _ws, _epics), do: "D#{d}"
+  defp chip_value(:repo, repo, _ws, _epics), do: repo
+  defp chip_value(:epic, :none, _ws, _epics), do: "none"
+
+  defp chip_value(:epic, id, _ws, epics) do
+    case Enum.find(epics, &(&1.id == id)) do
+      %{title: title} -> "#{id} — #{title}"
+      _ -> id
+    end
+  end
 
   defp workspace_name(workspaces, id) do
     case Enum.find(workspaces, &(&1.id == id)) do
@@ -518,12 +570,21 @@ defmodule WardmastWeb.TaskIndexLive do
     end
   end
 
+  # The filters with `key` back at its default — what a chip's × links to.
+  defp without_filter(f, key), do: Map.put(f, key, Map.fetch!(@default_filters, key))
+
+  # Every chip cleared; the state tab and sort stay where they are.
+  defp without_filters(f), do: Enum.reduce(@chip_keys, f, &without_filter(&2, &1))
+
+  defp state_label(:open), do: "open"
+  defp state_label(:all), do: nil
+  defp state_label(state), do: Atom.to_string(state)
+
   # ---- render ----
 
   @impl true
   def render(assigns) do
-    assigns =
-      assign(assigns, :active_filters, active_filter_summary(assigns.f, assigns.workspaces))
+    assigns = assign(assigns, :chips, active_chips(assigns.f, assigns.workspaces, assigns.epics))
 
     ~H"""
     <Layouts.app
@@ -560,115 +621,202 @@ defmodule WardmastWeb.TaskIndexLive do
         </WardmastWeb.CoreComponents.Domain.index_header>
 
         <WardmastWeb.CoreComponents.Navigation.filter_tabs
+          id="tasks-state-tabs"
           tabs={@filter_tabs}
           active={Atom.to_string(@f.state)}
           tab_path={fn value -> task_path(%{@f | state: String.to_existing_atom(value)}, 1) end}
         />
 
-        <form
+        <.form
+          for={@form}
           id="tasks-filter-form"
           phx-change="filter"
-          class="flex flex-wrap items-end gap-2.5 p-3 rounded-[var(--radius-field)] border border-solid border-[var(--border-strong)] bg-[var(--arb-canvas-sunken)]"
+          phx-submit="filter"
+          class="flex flex-col gap-2.5 p-3 rounded-[var(--radius-field)] border border-solid border-[var(--border-strong)] bg-[var(--arb-canvas-sunken)]"
         >
-          <div class="flex-1 min-w-[200px]">
-            <WardmastWeb.CoreComponents.Forms.input
-              type="text"
-              name="q"
-              id="tasks-search"
-              value={@f.q}
-              placeholder="Search id or title…"
-              phx-debounce="300"
-              mono={false}
-            />
+          <div class="flex flex-col sm:flex-row sm:items-center gap-2.5">
+            <div class="flex-1 min-w-0">
+              <WardmastWeb.CoreComponents.Forms.input
+                type="search"
+                name={@form[:q].name}
+                id="tasks-search"
+                value={@form[:q].value}
+                placeholder={"Search #{plural(@issue_label)} by id, title or description…"}
+                aria-label={"Search #{plural(@issue_label)}"}
+                autocomplete="off"
+                phx-debounce="300"
+                mono={false}
+                icon={search_icon(%{})}
+              />
+            </div>
+            <label for="tasks-filter-sort" class="flex items-center gap-2 shrink-0">
+              <span class="text-[11px] font-medium text-[var(--text-label)] whitespace-nowrap">
+                Sort by
+              </span>
+              <div class="flex-1 min-w-0 sm:flex-none sm:w-[150px]">
+                <WardmastWeb.CoreComponents.Forms.select
+                  name={@form[:sort].name}
+                  id="tasks-filter-sort"
+                  size="sm"
+                  value={@form[:sort].value}
+                  options={@sort_options}
+                />
+              </div>
+            </label>
           </div>
 
-          <WardmastWeb.CoreComponents.Forms.select
-            name="workspace"
-            id="tasks-filter-workspace"
-            size="sm"
-            prompt="Any workspace"
-            value={@f.workspace || ""}
-            options={ensure_selected_option(Enum.map(@workspaces, &{&1.name, &1.id}), @f.workspace)}
-          />
+          <div class="flex flex-wrap items-center gap-2">
+            <div class={filter_slot_class()}>
+              <WardmastWeb.CoreComponents.Forms.select
+                name={@form[:workspace].name}
+                id="tasks-filter-workspace"
+                size="sm"
+                prompt="Any workspace"
+                aria-label="Workspace"
+                value={@form[:workspace].value}
+                options={
+                  ensure_selected_option(Enum.map(@workspaces, &{&1.name, &1.id}), @f.workspace)
+                }
+              />
+            </div>
+            <div class={filter_slot_class()}>
+              <WardmastWeb.CoreComponents.Forms.select
+                name={@form[:type].name}
+                id="tasks-filter-type"
+                size="sm"
+                prompt="Any type"
+                aria-label="Type"
+                value={@form[:type].value}
+                options={Enum.map(@issue_types, &{Phoenix.Naming.humanize(&1), Atom.to_string(&1)})}
+              />
+            </div>
+            <div class={filter_slot_class()}>
+              <WardmastWeb.CoreComponents.Forms.select
+                name={@form[:priority].name}
+                id="tasks-filter-priority"
+                size="sm"
+                prompt="Any priority"
+                aria-label="Priority"
+                value={@form[:priority].value}
+                options={Enum.map(@priorities, &{"P#{&1}", Integer.to_string(&1)})}
+              />
+            </div>
+            <button
+              type="button"
+              id="tasks-more-filters-toggle"
+              phx-click="toggle_more_filters"
+              aria-expanded={to_string(@more_filters_open?)}
+              aria-controls="tasks-more-filters"
+              class={[
+                "inline-flex items-center gap-1.5 h-[var(--control-sm)] px-2.5 rounded-[var(--radius-field)] cursor-pointer",
+                "border border-dashed border-[var(--border-strong)] bg-transparent",
+                "text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--accent-primary)]",
+                "transition-colors duration-[var(--dur-hover)]"
+              ]}
+            >
+              <WardmastWeb.CoreComponents.Core.icon
+                name="hero-adjustments-horizontal-micro"
+                size={12}
+              />
+              <span>{if @more_filters_open?, do: "Fewer filters", else: "More filters"}</span>
+              <span
+                :if={more_filters_count(@f) > 0}
+                id="tasks-more-filters-count"
+                class="inline-flex items-center justify-center min-w-[16px] h-[16px] px-1 rounded-full bg-[var(--accent-primary)] text-[10px] font-semibold text-[var(--surface-card)]"
+              >
+                {more_filters_count(@f)}
+              </span>
+              <WardmastWeb.CoreComponents.Core.icon
+                name="hero-chevron-down-micro"
+                size={11}
+                class={["transition-transform", @more_filters_open? && "rotate-180"]}
+              />
+            </button>
+          </div>
 
-          <WardmastWeb.CoreComponents.Forms.select
-            name="type"
-            id="tasks-filter-type"
-            size="sm"
-            prompt="Any type"
-            value={if @f.type, do: Atom.to_string(@f.type), else: ""}
-            options={Enum.map(@issue_types, &{Phoenix.Naming.humanize(&1), Atom.to_string(&1)})}
-          />
-
-          <WardmastWeb.CoreComponents.Forms.select
-            name="priority"
-            id="tasks-filter-priority"
-            size="sm"
-            prompt="Any priority"
-            value={if @f.priority, do: Integer.to_string(@f.priority), else: ""}
-            options={Enum.map(@priorities, &{"P#{&1}", Integer.to_string(&1)})}
-          />
-
-          <WardmastWeb.CoreComponents.Forms.select
-            name="difficulty"
-            id="tasks-filter-difficulty"
-            size="sm"
-            prompt="Any difficulty"
-            value={difficulty_select_value(@f.difficulty)}
-            options={[
-              {"Unrated", "none"} | Enum.map(@difficulties, &{"D#{&1}", Integer.to_string(&1)})
-            ]}
-          />
-
-          <WardmastWeb.CoreComponents.Forms.select
-            name="stage"
-            id="tasks-filter-stage"
-            size="sm"
-            prompt="Backlog + Ready"
-            value={if @f.stage, do: Atom.to_string(@f.stage), else: ""}
-            options={[{"Backlog", "backlog"}, {"Ready", "ready"}]}
-          />
-
-          <WardmastWeb.CoreComponents.Forms.select
-            name="repo"
-            id="tasks-filter-repo"
-            size="sm"
-            prompt="Any repo"
-            value={@f.repo || ""}
-            options={ensure_selected_option(@repos, @f.repo)}
-          />
-
-          <WardmastWeb.CoreComponents.Forms.select
-            name="epic"
-            id="tasks-filter-epic"
-            size="sm"
-            prompt="Any parent"
-            value={epic_select_value(@f.epic)}
-            options={
-              ensure_selected_option(
-                [{"No parent", "none"} | Enum.map(@epics, &{"#{&1.id} — #{&1.title}", &1.id})],
-                epic_extra_selected(@f.epic)
-              )
-            }
-          />
-
-          <WardmastWeb.CoreComponents.Forms.select
-            name="sort"
-            id="tasks-filter-sort"
-            size="sm"
-            value={Atom.to_string(@f.sort)}
-            options={@sort_options}
-          />
-
-          <.link
-            :if={@active_filters != []}
-            id="tasks-clear-filters"
-            patch={~p"/tasks"}
-            class="text-[11.5px] text-[var(--text-link)] hover:underline whitespace-nowrap pb-1.5"
+          <div
+            id="tasks-more-filters"
+            data-open={to_string(@more_filters_open?)}
+            class={["flex flex-wrap items-center gap-2", !@more_filters_open? && "hidden"]}
           >
-            Clear filters
-          </.link>
-        </form>
+            <div class={filter_slot_class()}>
+              <WardmastWeb.CoreComponents.Forms.select
+                name={@form[:difficulty].name}
+                id="tasks-filter-difficulty"
+                size="sm"
+                prompt="Any difficulty"
+                aria-label="Difficulty"
+                value={@form[:difficulty].value}
+                options={[
+                  {"Unrated", "none"} | Enum.map(@difficulties, &{"D#{&1}", Integer.to_string(&1)})
+                ]}
+              />
+            </div>
+            <div class={filter_slot_class()}>
+              <WardmastWeb.CoreComponents.Forms.select
+                name={@form[:repo].name}
+                id="tasks-filter-repo"
+                size="sm"
+                prompt="Any repo"
+                aria-label="Repo"
+                value={@form[:repo].value}
+                options={ensure_selected_option(@repos, @f.repo)}
+              />
+            </div>
+            <div class={[filter_slot_class(), "sm:w-[260px]"]}>
+              <WardmastWeb.CoreComponents.Forms.select
+                name={@form[:epic].name}
+                id="tasks-filter-epic"
+                size="sm"
+                prompt="Any parent"
+                aria-label="Parent epic"
+                value={@form[:epic].value}
+                options={
+                  ensure_selected_option(
+                    [{"No parent", "none"} | Enum.map(@epics, &{"#{&1.id} — #{&1.title}", &1.id})],
+                    epic_extra_selected(@f.epic)
+                  )
+                }
+              />
+            </div>
+          </div>
+
+          <div
+            :if={@chips != []}
+            id="tasks-active-filters"
+            class="flex flex-wrap items-center gap-1.5 pt-2.5 border-t border-dashed border-[var(--border-strong)]"
+          >
+            <span class="mr-0.5 text-[11px] text-[var(--text-label)]">Filtered by</span>
+            <.link
+              :for={{key, label, value} <- @chips}
+              id={"tasks-chip-#{key}"}
+              patch={task_path(without_filter(@f, key), 1)}
+              aria-label={"Remove #{label} filter"}
+              title={"Remove #{label} filter"}
+              class={[
+                "group inline-flex items-center gap-1 max-w-full h-[22px] pl-2 pr-1 rounded-full",
+                "border border-solid border-[var(--border-strong)] bg-[var(--surface-card)]",
+                "font-[family-name:var(--font-mono)] text-[11px]",
+                "hover:border-[var(--accent-primary)] transition-colors duration-[var(--dur-hover)]"
+              ]}
+            >
+              <span class="text-[var(--text-label)]">{label}:</span>
+              <span class="truncate max-w-[220px] text-[var(--text-title)]">{value}</span>
+              <WardmastWeb.CoreComponents.Core.icon
+                name="hero-x-mark-micro"
+                size={12}
+                class="shrink-0 opacity-60 group-hover:opacity-100"
+              />
+            </.link>
+            <.link
+              id="tasks-clear-filters"
+              patch={task_path(without_filters(@f), 1)}
+              class="ml-1 text-[11.5px] text-[var(--text-link)] hover:underline whitespace-nowrap"
+            >
+              Clear all
+            </.link>
+          </div>
+        </.form>
 
         <div
           :if={@filter_options_error}
@@ -695,15 +843,6 @@ defmodule WardmastWeb.TaskIndexLive do
           >
             Retry
           </button>
-        </div>
-
-        <div :if={@active_filters != []} id="tasks-active-filters" class="flex flex-wrap gap-1.5">
-          <span
-            :for={label <- @active_filters}
-            class="badge badge-ghost text-[10.5px] font-[family-name:var(--font-mono)]"
-          >
-            {label}
-          </span>
         </div>
 
         <div
@@ -756,12 +895,15 @@ defmodule WardmastWeb.TaskIndexLive do
 
             <div :if={@tasks_loaded? and @tasks == []} id="tasks-empty">
               <WardmastWeb.CoreComponents.Feedback.empty_state icon="hero-clipboard-document-list">
-                No {plural(@issue_label)} match
-                <%= if @active_filters != [] do %>
-                  the active filters ({Enum.join(@active_filters, ", ")}).
-                <% else %>
-                  this filter.
-                <% end %>
+                {empty_message(@f.state, @chips, @issue_label)}
+                <.link
+                  :if={@chips != []}
+                  id="tasks-empty-clear-filters"
+                  patch={task_path(without_filters(@f), 1)}
+                  class="text-[var(--text-link)] hover:underline"
+                >
+                  Clear filters
+                </.link>
               </WardmastWeb.CoreComponents.Feedback.empty_state>
             </div>
 
@@ -806,6 +948,30 @@ defmodule WardmastWeb.TaskIndexLive do
   end
 
   # ---- view helpers ----
+
+  defp search_icon(assigns) do
+    ~H"""
+    <WardmastWeb.CoreComponents.Core.icon
+      name="hero-magnifying-glass-micro"
+      size={13}
+      color="var(--text-label)"
+    />
+    """
+  end
+
+  # Compact, wrapping filter controls: two to a row at phone width, a fixed
+  # width from `sm` up.
+  defp filter_slot_class, do: "min-w-[130px] flex-1 sm:flex-none sm:w-[170px]"
+
+  defp empty_message(state, [], label) do
+    "No #{[state_label(state), plural(label)] |> Enum.reject(&is_nil/1) |> Enum.join(" ")} yet."
+  end
+
+  defp empty_message(state, chips, label) do
+    filters = Enum.map_join(chips, ", ", fn {_key, name, value} -> "#{name}: #{value}" end)
+    noun = [state_label(state), plural(label)] |> Enum.reject(&is_nil/1) |> Enum.join(" ")
+    "No #{noun} match the active filters (#{filters})."
+  end
 
   defp tasks_state(_loaded?, error) when not is_nil(error), do: "error"
   defp tasks_state(true, nil), do: "loaded"
