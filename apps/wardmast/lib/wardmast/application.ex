@@ -152,6 +152,10 @@ defmodule Wardmast.Application do
         # until a grok worker asks for a token.
         Wardmast.Grok.CredentialBroker,
         {Registry, keys: :unique, name: Wardmast.Worker.Registry},
+        # bd-a9q2sp: every live ReviewGate registers under its task id (`:duplicate` — a second
+        # gate is recorded and warned about, not refused), so two gates sharing one worktree
+        # show up in the log instead of as an unexplained push race.
+        {Registry, keys: :duplicate, name: Wardmast.Worker.GateRegistry},
         # bd-9fgg04: live agent work that runs outside Wardmast.Worker.Supervisor
         # (a dispatch still provisioning, a PR review/reply shelling out to the
         # agent CLI) registers here for its duration — see Wardmast.Board.Drain.
@@ -218,6 +222,9 @@ defmodule Wardmast.Application do
         # G19: parks a live quarantine/probation run past its tier's token or wall-clock
         # cap, and pages for an operator-set cap on a page tier.
         Wardmast.Guardrails.SpendPatrol,
+        # GitHub #1657: ends a run stuck in `starting` with no agent past a timeout, so
+        # a failed start cannot sit in `worker_list` / `arb prime` as an active worker.
+        Wardmast.Workers.StuckStartReaper,
         # Polls GitHub for a newer published release and records "update available"
         # (check + notify only; never deploys). Off in dev/test. See
         # Wardmast.Release.UpdateCheck.

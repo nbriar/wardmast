@@ -153,6 +153,65 @@ defmodule Wardmast.Screenshots.CaptureTest do
     assert File.exists?(by_id["gone"].before.file)
   end
 
+  describe "a route that redirects (bd-92wtof)" do
+    alias Wardmast.Screenshots.Section
+    alias Wardmast.Worker.ReviewGate.ScreenshotGate
+
+    defp redirect_plan(dir, extra \\ %{}) do
+      write_plan!(dir, [Map.merge(%{"id" => "devices", "path" => "/admin/devices"}, extra)])
+    end
+
+    test "both sides redirecting is a redirected pair, never an unchanged one", %{tmp_dir: dir} do
+      routes = %{
+        "before" => %{"/admin/devices" => {:redirect, "/dashboard"}},
+        "after" => %{"/admin/devices" => {:redirect, "/dashboard"}}
+      }
+
+      assert {:ok, %{pairs: [pair]} = result} = run(dir, redirect_plan(dir), %{routes: routes})
+      assert pair.kind == :redirected
+
+      assert %{status: :redirected, requested: "/admin/devices", final: "/dashboard"} =
+               pair.after
+
+      assert %{status: :redirected} = pair.before
+      refute File.exists?(Path.join([dir, "out", "images", "devices__desktop-light__after.png"]))
+
+      shot = recorded(dir)["shots"] |> hd()
+      assert shot["kind"] == "redirected"
+
+      assert shot["after"] == %{
+               "status" => "redirected",
+               "requested" => "/admin/devices",
+               "final" => "/dashboard"
+             }
+
+      text = "route /admin/devices redirected to /dashboard; no screenshot"
+      assert {:proceed, brief} = ScreenshotGate.route({:ok, result})
+      assert brief =~ text
+
+      pr_body = result |> Capture.poster_pairs() |> Enum.map(&poster_row/1) |> Section.render()
+      assert pr_body =~ text
+    end
+
+    test "only the head redirecting keeps the base image", %{tmp_dir: dir} do
+      routes = %{
+        "before" => %{"/admin/devices" => 200},
+        "after" => %{"/admin/devices" => {:redirect, "/dashboard"}}
+      }
+
+      assert {:ok, %{pairs: [pair]}} = run(dir, redirect_plan(dir), %{routes: routes})
+      assert pair.kind == :redirected
+      assert %{status: :ok} = pair.before
+      assert %{status: :redirected, final: "/dashboard"} = pair.after
+    end
+
+    test "allow_redirect reaches the shooter entry", %{tmp_dir: dir} do
+      routes = %{"before" => %{"/admin/devices" => 200}, "after" => %{"/admin/devices" => 200}}
+      plan = redirect_plan(dir, %{"allow_redirect" => true})
+      assert {:ok, %{pairs: [%{kind: :changed}]}} = run(dir, plan, %{routes: routes})
+    end
+  end
+
   test "before_path is the path used at the base commit", %{tmp_dir: dir} do
     plan = write_plan!(dir, [%{"id" => "moved", "path" => "/p", "before_path" => "/patient"}])
     routes = %{"before" => %{"/patient" => 200}, "after" => %{"/p" => 200}}
@@ -345,6 +404,45 @@ defmodule Wardmast.Screenshots.CaptureTest do
 
       assert failure.code == :shot_failed
       assert failure.message =~ "#edit"
+      # the warning names which side (before = merge-base) failed
+      assert failure.message =~ "(at the merge-base)"
+    end
+
+    test "a transport failure adds the booter's own probe of the failing path to the log", %{
+      tmp_dir: dir
+    } do
+      plan = write_plan!(dir, [%{"id" => "home", "path" => "/patients"}])
+
+      ctx = %{
+        shoot_error:
+          {:shot, "page.goto: net::ERR_EMPTY_RESPONSE at http://127.0.0.1:1/switch-tenant/x?a=b"},
+        server_logs: %{"before" => "BEFORE-LOG"},
+        diagnoses: %{"before" => "host probe GET /switch-tenant/x via the relay: status 200"}
+      }
+
+      assert {:error, failure} = run(dir, plan, ctx)
+      assert_received {:diagnose, "before", "/switch-tenant/x?a=b"}
+      assert failure.server_log =~ "BEFORE-LOG"
+      assert failure.server_log =~ "host probe GET /switch-tenant/x via the relay: status 200"
+      assert recorded(dir)["failure"]["server_log"] =~ "host probe GET /switch-tenant/x"
+    end
+
+    test "a transport failure whose probe gives no answer still records that, never nothing", %{
+      tmp_dir: dir
+    } do
+      plan = write_plan!(dir, [%{"id" => "home", "path" => "/"}])
+
+      ctx = %{shoot_error: {:shot, "page.goto: net::ERR_EMPTY_RESPONSE at http://127.0.0.1:1/"}}
+
+      assert {:error, _} = run(dir, plan, ctx)
+      assert recorded(dir)["failure"]["server_log"] =~ "host probe unavailable"
+    end
+
+    test "a failure that is not a transport error is not probed", %{tmp_dir: dir} do
+      plan = write_plan!(dir, [%{"id" => "home", "path" => "/"}])
+      ctx = %{shoot_error: {:shot, "selector #edit not found"}}
+      assert {:error, _} = run(dir, plan, ctx)
+      refute_received {:diagnose, _, _}
     end
 
     test "a shot failure records the tail of the app's server output for that side", %{
@@ -764,6 +862,79 @@ defmodule Wardmast.Screenshots.CaptureTest do
       assert recorded["state"] == "failed"
       assert recorded["failure"]["code"] == "fixture_marker_mismatch"
       refute File.read!(Path.join([dir, "out", "capture.json"])) =~ "SECRET-BODY"
+    end
+
+    @login %{
+      "kind" => "form",
+      "path" => "/login",
+      "username_selector" => "#u",
+      "password_selector" => "#p",
+      "submit_selector" => "#go",
+      "default_persona" => "a",
+      "personas" => %{"a" => %{"username" => "a", "password" => "b"}}
+    }
+
+    # /patients-style marker: gated behind the login, so an anonymous GET can never pass it.
+    defp gated_config(extra \\ %{}),
+      do: %{
+        @config
+        | login: @login,
+          fixture_check: %{
+            "marker" => Map.merge(%{"path" => "/patients", "contains" => "Jordan Ellis"}, extra)
+          }
+      }
+
+    test "with a login the anonymous probe does not run: the shooter's session checks it", %{
+      tmp_dir: dir,
+      base_url: base_url
+    } do
+      plan = write_plan!(dir, [%{"id" => "home", "path" => "/"}])
+
+      # The marker plug answers 404 to /patients: were the anonymous probe made, it would fail.
+      assert {:ok, _} = run(dir, plan, %{base_url: base_url}, config: gated_config())
+      assert_received {:shoot, "before", _, _, _}
+    end
+
+    test "a login config with marker.auth false still probes anonymously", %{
+      tmp_dir: dir,
+      base_url: base_url
+    } do
+      plan = write_plan!(dir, [%{"id" => "home", "path" => "/"}])
+
+      assert {:error, failure} =
+               run(dir, plan, %{base_url: base_url}, config: gated_config(%{"auth" => false}))
+
+      assert failure.code == :fixture_marker_mismatch
+      refute_received {:shoot, _, _, _, _}
+    end
+
+    test "a marker the logged-in shooter rejects blocks every shot, without page content", %{
+      tmp_dir: dir,
+      base_url: base_url
+    } do
+      plan =
+        write_plan!(dir, [%{"id" => "home", "path" => "/"}, %{"id" => "other", "path" => "/"}])
+
+      reason = "fixture_check: GET /patients after login answered 302, not 200 with the marker"
+
+      assert {:error, failure} =
+               run(dir, plan, %{base_url: base_url, shoot_error: {:fixture_marker, reason}},
+                 config: gated_config()
+               )
+
+      assert failure.code == :fixture_marker_mismatch
+      assert failure.role == "before"
+      assert failure.message =~ "nothing was shot"
+      assert failure.message =~ "/patients"
+      refute failure.message =~ "SECRET-BODY"
+      # the first shot's refusal stops the run: the second is never taken, and the app is stopped
+      assert_received {:shoot, "before", _, _, _}
+      refute_received {:shoot, _, _, _, _}
+      assert_received {:stop, "before", _}
+
+      recorded = recorded(dir)
+      assert recorded["state"] == "failed"
+      assert recorded["failure"]["code"] == "fixture_marker_mismatch"
     end
 
     test "no fixture_check means no probe", %{tmp_dir: dir} do

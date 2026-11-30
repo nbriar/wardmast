@@ -89,13 +89,14 @@ defmodule Wardmast.Screenshots.Capture do
           }
           | %{status: :absent, reason: String.t()}
           | %{status: :withheld, rule: String.t()}
+          | %{status: :redirected, requested: String.t(), final: String.t()}
   @type pair :: %{
           id: String.t(),
           title: String.t(),
           viewport: String.t(),
           theme: String.t(),
           label: String.t(),
-          kind: :changed | :new | :removed,
+          kind: :changed | :new | :removed | :redirected,
           before: side(),
           after: side()
         }
@@ -477,7 +478,10 @@ defmodule Wardmast.Screenshots.Capture do
 
   # bd-995svb (design §9.4): with `fixture_check.marker` the app must say it runs on fixture data,
   # after every boot and before any shot. A mismatch aborts the boot; the failure names the path
-  # and never the body.
+  # and never the body. With a `login` the marker is not probed here (anonymously it could only
+  # be a redirect to sign-in): the shooter checks it in the logged-in session, after login and
+  # `post_login_path`, before the shot (bd-ckriya; see `Safety.probe_marker/3`), and its refusal
+  # arrives from `shoot_one/4` as the same `:fixture_marker_mismatch`.
   defp probe_fixture(st, spec, target) do
     reach = if target.app, do: st.sandbox.reach(target.app), else: []
 
@@ -486,14 +490,17 @@ defmodule Wardmast.Screenshots.Capture do
         :ok
 
       {:error, reason} ->
-        {:error,
-         Failure.new(
-           :fixture_marker_mismatch,
-           "the app at the #{describe_role(spec.role)} did not pass the fixture check, so " <>
-             "nothing was shot: #{reason}",
-           role: spec.role
-         )}
+        {:error, marker_failure(spec.role, reason)}
     end
+  end
+
+  defp marker_failure(role, reason) do
+    Failure.new(
+      :fixture_marker_mismatch,
+      "the app at the #{describe_role(role)} did not pass the fixture check, so " <>
+        "nothing was shot: #{reason}",
+      role: role
+    )
   end
 
   defp boot(st, spec) do
@@ -590,7 +597,10 @@ defmodule Wardmast.Screenshots.Capture do
   # its output) rather than as whatever the browser made of a refused or empty response.
   defp recheck_ready(st, spec, target) do
     if function_exported?(st.booter, :ready, 2) do
-      case safe_call(fn -> st.booter.ready(spec, target.handle) end, :ok) do
+      case safe_call(
+             fn -> st.booter.ready(spec, target.handle) end,
+             {:error, "the readiness probe crashed (the app process is gone)"}
+           ) do
         :ok ->
           :ok
 
@@ -606,6 +616,56 @@ defmodule Wardmast.Screenshots.Capture do
       end
     else
       :ok
+    end
+  end
+
+  # A transport failure (empty or reset response) is probed from the host too, on the path the
+  # browser was loading: the answer lands next to the app's own output in the failure. The probe
+  # section is ALWAYS present for a transport failure (bd-b2e1ev): when the booter cannot probe, or
+  # the probe crashes, the section says so, so an absent probe is never mistaken for a probe that
+  # was not attempted.
+  defp failure_log(st, spec, target, reason, path) do
+    log = server_log(st, spec, target)
+
+    if transport_failure?(reason) do
+      probe = host_probe(st, spec, target, failing_path(reason, path))
+      String.trim("#{log}\n--- host probe ---\n#{String.replace_invalid(probe)}")
+    else
+      log
+    end
+  end
+
+  defp host_probe(st, spec, target, probe_path) do
+    if Code.ensure_loaded?(st.booter) and function_exported?(st.booter, :diagnose, 3) do
+      case safe_call(fn -> st.booter.diagnose(spec, target.handle, probe_path) end, :crashed) do
+        probe when is_binary(probe) ->
+          probe
+
+        :crashed ->
+          Logger.warning("Screenshots.Capture: the host probe of #{probe_path} crashed")
+          "host probe of #{probe_path} crashed"
+
+        _ ->
+          "host probe unavailable: the app handle cannot be probed from the host"
+      end
+    else
+      "host probe unavailable: the booter #{inspect(st.booter)} has no diagnose/3"
+    end
+  end
+
+  defp transport_failure?({:shot, detail}),
+    do:
+      detail_text(detail) =~
+        ~r/net::ERR_(EMPTY_RESPONSE|CONNECTION_|SOCKET_NOT_CONNECTED|CONTENT_LENGTH_MISMATCH|INCOMPLETE_CHUNKED_ENCODING)/
+
+  defp transport_failure?(_), do: false
+
+  # The URL in the browser's message ("... at http://127.0.0.1:31234/switch-tenant/x"), which may be
+  # the login's post-login path rather than the shot's route.
+  defp failing_path({:shot, detail}, path) do
+    case Regex.run(~r{ at https?://[^/\s]+(/\S*)}, detail_text(detail)) do
+      [_, found] -> found
+      _ -> path
     end
   end
 
@@ -655,23 +715,38 @@ defmodule Wardmast.Screenshots.Capture do
     }
 
     try do
-      case call_shooter(st.shooter, shot) do
-        :ok ->
-          # No page text reported: nothing was scanned, so nothing is trusted.
-          scanned(st, :unscanned, out_file, name, role, entry)
-
-        {:ok, %{text: texts}} when is_list(texts) ->
-          scanned(st, texts, out_file, name, role, entry)
-
-        {:error, {:http_status, 404}} ->
-          {:ok, :absent}
-
-        {:error, reason} ->
-          failure = shot_failure(reason, role, entry, path)
-          {:error, %{failure | server_log: server_log(st, spec, target)}}
-      end
+      st.shooter
+      |> call_shooter(shot)
+      |> shot_outcome(st, spec, target, {out_file, name, role, entry, path})
     after
       File.rm_rf(scratch)
+    end
+  end
+
+  defp shot_outcome(:ok, st, _spec, _target, {out_file, name, role, entry, _path}) do
+    # No page text reported: nothing was scanned, so nothing is trusted.
+    scanned(st, :unscanned, out_file, name, role, entry)
+  end
+
+  defp shot_outcome({:ok, %{text: texts}}, st, _spec, _target, {out_file, name, role, entry, _})
+       when is_list(texts) do
+    scanned(st, texts, out_file, name, role, entry)
+  end
+
+  defp shot_outcome({:error, reason}, st, spec, target, {_out, _name, role, entry, path}) do
+    case reason do
+      {:http_status, 404} ->
+        {:ok, :absent}
+
+      {:redirected, requested, final} ->
+        {:ok, {:ok, %{status: :redirected, requested: requested, final: final}}}
+
+      {:fixture_marker, reason} ->
+        {:error, marker_failure(role, reason)}
+
+      reason ->
+        failure = shot_failure(reason, role, entry, path)
+        {:error, %{failure | server_log: failure_log(st, spec, target, reason, path)}}
     end
   end
 
@@ -743,7 +818,9 @@ defmodule Wardmast.Screenshots.Capture do
   end
 
   defp shot_failure({:shot, detail}, role, entry, _path) do
-    Failure.new(:shot_failed, "#{entry.id}: #{detail_text(detail)}",
+    Failure.new(
+      :shot_failed,
+      "#{entry.id}: #{detail_text(detail)} (at the #{describe_role(role)})",
       role: role,
       shot: entry.id,
       detail: detail_text(detail)
@@ -773,6 +850,14 @@ defmodule Wardmast.Screenshots.Capture do
     end
   end
 
+  # bd-92wtof: a side whose route redirected has no picture of the page that was asked for, so the
+  # pair is never `:changed` (two redirects to the same page would read as an unchanged UI).
+  defp pair_one(entry, {:ok, %{status: :redirected}} = before_side, after_side),
+    do: redirected_pair(entry, before_side, after_side)
+
+  defp pair_one(entry, before_side, {:ok, %{status: :redirected}} = after_side),
+    do: redirected_pair(entry, before_side, after_side)
+
   defp pair_one(entry, {:ok, before_img}, {:ok, after_img}),
     do: {:ok, build_pair(entry, :changed, before_img, after_img)}
 
@@ -798,6 +883,12 @@ defmodule Wardmast.Screenshots.Capture do
        detail: %{path: entry.path, status: 404}
      )}
   end
+
+  defp redirected_pair(entry, before_side, after_side),
+    do: {:ok, build_pair(entry, :redirected, side_of(before_side), side_of(after_side))}
+
+  defp side_of({:ok, side}), do: side
+  defp side_of(:absent), do: %{status: :absent, reason: "absent at this commit (404)"}
 
   defp build_pair(entry, kind, before_side, after_side) do
     %{
@@ -829,6 +920,8 @@ defmodule Wardmast.Screenshots.Capture do
     do: %{name: name, data: File.read!(file)}
 
   defp poster_side(%{status: :absent, reason: reason}), do: {:text, reason}
+
+  defp poster_side(%{status: :redirected} = side), do: {:text, redirect_text(side)}
 
   defp poster_side(%{status: :withheld, rule: rule}),
     do: {:text, "withheld by the data-safety scan: #{rule}"}
@@ -902,6 +995,9 @@ defmodule Wardmast.Screenshots.Capture do
       "bytes" => s.bytes
     }
 
+  defp side_json(%{status: :redirected, requested: requested, final: final}),
+    do: %{"status" => "redirected", "requested" => requested, "final" => final}
+
   defp side_json(%{status: :withheld, rule: rule}),
     do: %{"status" => "withheld", "rule" => rule}
 
@@ -916,6 +1012,16 @@ defmodule Wardmast.Screenshots.Capture do
       _ -> :ok
     end
   end
+
+  @doc "The reviewer/PR text for a side whose route redirected (paths only)."
+  @spec redirect_text(%{
+          :requested => String.t(),
+          :final => String.t(),
+          optional(atom()) => term()
+        }) ::
+          String.t()
+  def redirect_text(%{requested: requested, final: final}),
+    do: "route #{requested} redirected to #{final}; no screenshot"
 
   defp describe_role("before"), do: "merge-base"
   defp describe_role("after"), do: "head"

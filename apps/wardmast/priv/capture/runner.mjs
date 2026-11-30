@@ -11,6 +11,11 @@
 //                                                            page's text (JSON) at spec.text_file
 //   {"ok":false,"kind":"http_status","status":404}           the route answered >= 400
 //   {"ok":false,"kind":"shot","reason":"..."}                anything else (login, a step, ...)
+//   {"ok":false,"kind":"redirected","requested":"/a","final":"/b"}
+//                                                            the route landed on another path (paths only)
+//   {"ok":false,"kind":"fixture_marker","problem":"status|redirected|missing|failed"}
+//                                                            the fixture marker was not shown in the
+//                                                            logged-in session; nothing was shot
 //
 // and the exit status is 0 whenever an answer was printed. This runs headless Chromium
 // (`spec.chrome`) over CDP through playwright-core, one fresh browser context per shot, so a shot
@@ -49,7 +54,7 @@ function emit(result) {
 const firstLine = (err) =>
   String((err && err.message) || err)
     .split("\n")[0]
-    .slice(0, 300)
+    .slice(0, 500)
 
 // ── success detection ────────────────────────────────────────────────────
 
@@ -107,6 +112,50 @@ const str = (v, what) => {
   return v
 }
 
+// bd-b2e1ev: a GET that the app drops on the floor (net::ERR_EMPTY_RESPONSE, a reset or refused
+// connection) is retried a few times with a short back-off before it is a failure: a freshly
+// booted app can drop one request (a worker recycling, a code reload) and answer the next. Only
+// these transport errors are retried; a status code or a timeout is never.
+const TRANSIENT_NET = /net::ERR_(EMPTY_RESPONSE|CONNECTION_RESET|CONNECTION_REFUSED|CONNECTION_CLOSED|CONNECTION_ABORTED)/
+const NAV_ATTEMPTS = 4
+
+async function navigate(page, url, opts) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await page.goto(url, opts)
+    } catch (err) {
+      if (attempt >= NAV_ATTEMPTS || !TRANSIENT_NET.test(String(err && err.message))) {
+        // The runner reports only the FIRST line of an error (`firstLine`), and Playwright's message
+        // continues with a "Call log": a note appended at the end would never reach capture.json.
+        let note = attempt > 1 ? ` (after ${attempt} attempts)` : ""
+        if (TRANSIENT_NET.test(String(err && err.message))) note += await requestSize(page, url)
+        if (note) err.message = withFirstLineNote(err.message, note)
+        throw err
+      }
+      await new Promise((resolve) => setTimeout(resolve, 500 * attempt))
+    }
+  }
+}
+
+function withFirstLineNote(message, note) {
+  const text = String(message)
+  const nl = text.indexOf("\n")
+  return nl < 0 ? text + note : text.slice(0, nl) + note + text.slice(nl)
+}
+
+// bd-b2e1ev: a server that closes a connection without answering (and without logging) may be
+// refusing the request's size. The size of the Cookie header the browser would send, and of the
+// URL, rides in the failure so that is told apart from a dead route.
+async function requestSize(page, url) {
+  try {
+    const cookies = await page.context().cookies(url)
+    const header = cookies.map((c) => `${c.name}=${c.value}`).join("; ")
+    return ` [request: url ${url.length} bytes, ${cookies.length} cookies = ${header.length} bytes of Cookie header]`
+  } catch (_) {
+    return ""
+  }
+}
+
 async function settle(page, ms = 3000) {
   // Best effort: an app that never goes network-idle (long polls) is shot as it stands.
   await page.waitForLoadState("networkidle", { timeout: ms }).catch(() => {})
@@ -114,6 +163,26 @@ async function settle(page, ms = 3000) {
 }
 
 // ── login ────────────────────────────────────────────────────────────────
+
+// The visible flash/alert text on the (PHI-free) sign-in page, for a failed login's reason: first
+// line only, capped at 200 chars. "" when there is none.
+async function visibleAlert(page) {
+  try {
+    const text = await page.evaluate(() => {
+      const sel = '[role="alert"], .alert, [id^="flash"], [class*="flash"], [data-flash]'
+      for (const el of document.querySelectorAll(sel)) {
+        const r = el.getBoundingClientRect()
+        const t = (el.innerText || "").trim()
+        if (r.width > 0 && r.height > 0 && t !== "") return t
+      }
+      return ""
+    })
+    const line = String(text).split(/\r?\n/)[0].trim().slice(0, 200)
+    return line === "" ? "" : `; the page says ${JSON.stringify(line)}`
+  } catch {
+    return ""
+  }
+}
 
 async function doLogin(page, spec, timeoutMs) {
   const login = spec.login
@@ -123,7 +192,7 @@ async function doLogin(page, spec, timeoutMs) {
   const ok = successMatcher(login.success)
   const loginUrl = spec.base_url + login.path
 
-  const resp = await page.goto(loginUrl, { waitUntil: "load", timeout: timeoutMs })
+  const resp = await navigate(page, loginUrl, { waitUntil: "load", timeout: timeoutMs })
   if (resp && resp.status() >= 400) {
     throw fail(`login page GET ${login.path} answered ${resp.status()}`)
   }
@@ -137,6 +206,28 @@ async function doLogin(page, spec, timeoutMs) {
   }
 
   const step = clamp(login.timeout_ms, 1000, 30000, 10000)
+
+  // A LiveView sign-in form is reset when its socket connects, so a fill made before that is
+  // lost and a click before it can be swallowed. Wait for the configured ready_selector, or,
+  // when the page is a LiveView, for its main view to be connected.
+  const configured = typeof login.ready_selector === "string" && login.ready_selector !== ""
+  const readySelector = configured
+    ? login.ready_selector
+    : (await page.$("[data-phx-main]")) !== null
+      ? "[data-phx-main].phx-connected"
+      : null
+  if (readySelector !== null) {
+    try {
+      await page.waitForSelector(readySelector, { state: "attached", timeout: step })
+    } catch {
+      throw fail(
+        `login: the page never became ready within ${step} ms: ` +
+          `${configured ? "login.ready_selector" : "LiveView socket"} ${JSON.stringify(readySelector)} ` +
+          `did not appear on ${where(page.url())}`
+      )
+    }
+  }
+
   const fillField = async (selector, value, what) => {
     try {
       await page.locator(selector).fill(value, { timeout: STEP_TIMEOUT_MS })
@@ -156,9 +247,11 @@ async function doLogin(page, spec, timeoutMs) {
   try {
     await page.waitForURL((u) => ok(u.toString()), { timeout: step, waitUntil: "commit" })
   } catch {
+    await page.waitForLoadState("load", { timeout: 2000 }).catch(() => {})
     throw fail(
       `login as ${JSON.stringify(login.persona)} did not succeed: still on ${where(page.url())} ` +
-        `${step} ms after submitting (login.success: ${describeSuccess(login.success)})`
+        `${step} ms after submitting (login.success: ${describeSuccess(login.success)})` +
+        (await visibleAlert(page))
     )
   }
   // The redirect chain must come to rest somewhere that still counts as logged in.
@@ -166,7 +259,8 @@ async function doLogin(page, spec, timeoutMs) {
   if (!ok(page.url())) {
     throw fail(
       `login as ${JSON.stringify(login.persona)} did not succeed: ended on ${where(page.url())} ` +
-        `(login.success: ${describeSuccess(login.success)})`
+        `(login.success: ${describeSuccess(login.success)})` +
+        (await visibleAlert(page))
     )
   }
 
@@ -176,13 +270,55 @@ async function doLogin(page, spec, timeoutMs) {
     const target = spec.base_url + login.post_login_path
     let resp
     try {
-      resp = await page.goto(target, { waitUntil: "load", timeout: timeoutMs })
+      resp = await navigate(page, target, { waitUntil: "load", timeout: timeoutMs })
     } catch (err) {
       throw fail(`login.post_login_path ${login.post_login_path}: ${firstLine(err)}`)
     }
     if (resp && resp.status() >= 400) {
       throw fail(`login.post_login_path ${login.post_login_path} answered ${resp.status()}`)
     }
+  }
+}
+
+// ── fixture marker ───────────────────────────────────────────────────────
+
+// bd-ckriya: `fixture_check.marker` checked in THIS logged-in session, after the login and its
+// post-login path and before the shot's own navigation, so a marker path behind the login (an
+// anonymous GET only ever bounces to sign-in) can be verified. Nothing is shot if it fails. The
+// answer carries a problem CODE (`status` / `redirected` / `missing` / `failed`) and the status,
+// never the page's content or the needle: the host words the reason from the configured path.
+async function checkFixtureMarker(page, spec, timeoutMs) {
+  const marker = spec.fixture_marker
+  if (!marker) return
+  const problem = (code, extra = {}) =>
+    new ShotError("fixture_marker", `fixture marker ${marker.path}: ${code}`, {
+      problem: code,
+      ...extra
+    })
+
+  let resp
+  try {
+    resp = await navigate(page, spec.base_url + marker.path, { waitUntil: "load", timeout: timeoutMs })
+  } catch {
+    throw problem("failed")
+  }
+  if (!resp || resp.status() !== 200) throw problem("status", { status: resp ? resp.status() : 0 })
+
+  const trim = (p) => (p.length > 1 ? p.replace(/\/+$/, "") : p)
+  const wanted = trim(new URL(spec.base_url + marker.path).pathname)
+  if (trim(new URL(page.url()).pathname) !== wanted) throw problem("redirected")
+
+  // A LiveView page renders its content once connected: give the text a moment to appear.
+  try {
+    await page.waitForFunction(
+      (needle) =>
+        ((document.body && document.body.innerText) || "").includes(needle) ||
+        document.documentElement.outerHTML.includes(needle),
+      marker.contains,
+      { timeout: Math.min(timeoutMs, 5000) }
+    )
+  } catch {
+    throw problem("missing")
   }
 }
 
@@ -212,7 +348,7 @@ async function runStep(page, spec, step, theme) {
     case "scroll_to":
       return loc().scrollIntoViewIfNeeded(opts)
     case "goto": {
-      const resp = await page.goto(withQuery(spec.base_url, str(step.path, "path"), theme.query), {
+      const resp = await navigate(page, withQuery(spec.base_url, str(step.path, "path"), theme.query), {
         waitUntil: "load",
         timeout: spec.timeout_ms
       })
@@ -317,8 +453,9 @@ async function shoot(spec) {
     page.setDefaultNavigationTimeout(spec.timeout_ms)
 
     if (spec.login) await doLogin(page, spec, spec.timeout_ms)
+    await checkFixtureMarker(page, spec, spec.timeout_ms)
 
-    const resp = await page.goto(withQuery(spec.base_url, spec.path, theme.query), {
+    const resp = await navigate(page, withQuery(spec.base_url, spec.path, theme.query), {
       waitUntil: "load",
       timeout: spec.timeout_ms
     })
@@ -328,6 +465,7 @@ async function shoot(spec) {
       })
     }
     assertStillLoggedIn(page, spec)
+    assertNotRedirected(page, spec)
 
     for (const [i, step] of (shot.steps || []).entries()) {
       try {
@@ -348,6 +486,7 @@ async function shoot(spec) {
     }
 
     await settle(page)
+    if ((shot.steps || []).length === 0) assertNotRedirected(page, spec)
     for (const selector of shot.hide || []) {
       await page
         .locator(selector)
@@ -378,6 +517,23 @@ function assertStillLoggedIn(page, spec) {
       `redirected to ${where(page.url())} after logging in (the login did not hold, or the ` +
         `persona may not open ${spec.path})`
     )
+  }
+}
+
+// bd-92wtof: the route (after any login / post-login round trip) must still be the page the shot
+// asked for. A different final path is reported as {requested, final} (paths only, never content)
+// and nothing is shot, unless the shot sets `allow_redirect`. Trailing slashes and the query string
+// do not count as a redirect.
+function assertNotRedirected(page, spec) {
+  if ((spec.shot || {}).allow_redirect === true) return
+  const trim = (p) => (p.length > 1 ? p.replace(/\/+$/, "") : p)
+  const requested = trim(new URL(spec.base_url + spec.path).pathname)
+  const final = trim(new URL(page.url()).pathname)
+  if (requested !== final) {
+    throw new ShotError("redirected", `route ${requested} redirected to ${final}`, {
+      requested,
+      final
+    })
   }
 }
 

@@ -43,7 +43,8 @@ defmodule Wardmast.Screenshots.Capture.Shooter.CdpTest do
         wait_for: nil,
         target: nil,
         full_page: false,
-        hide: []
+        hide: [],
+        allow_redirect: false
       },
       overrides
     )
@@ -100,6 +101,13 @@ defmodule Wardmast.Screenshots.Capture.Shooter.CdpTest do
       assert pick(%{}, %{theme: %{"local_storage" => %{"theme" => "dark"}}}) == Cdp
       assert pick(%{}, %{config: %Config{login: @login}}) == Cdp
       assert pick(%{as: "admin"}, %{config: %Config{login: @login}}) == Cdp
+    end
+
+    test "login.ready_selector and timeout_ms ride in the spec", %{tmp_dir: dir} do
+      login = Map.merge(@login, %{"ready_selector" => "#ready", "timeout_ms" => 2000})
+      spec = Cdp.build_spec(shot(dir, %{login: login}), "/c")
+      assert spec["login"]["ready_selector"] == "#ready"
+      assert spec["login"]["timeout_ms"] == 2000
     end
 
     test "login kind none does not need it" do
@@ -164,6 +172,33 @@ defmodule Wardmast.Screenshots.Capture.Shooter.CdpTest do
       login = Map.put(@login, "post_login_path", "/x/{{persona.password}}")
       assert {:error, {:shot, msg}} = Cdp.shoot(shot(dir, %{login: login}))
       assert msg =~ "persona.password"
+    end
+
+    defp marker_shot(dir, marker, login \\ @login, overrides \\ %{}) do
+      config = struct!(Config, login: login, fixture_check: %{"marker" => marker})
+      shot(dir, Map.merge(%{config: config, login: login}, overrides))
+    end
+
+    test "with a login the fixture marker rides in the spec, to be checked after login", %{
+      tmp_dir: dir
+    } do
+      marker = %{"path" => "/patients", "contains" => "Jordan Ellis"}
+      spec = Cdp.build_spec(marker_shot(dir, marker), "/c")
+      assert spec["fixture_marker"] == %{"path" => "/patients", "contains" => "Jordan Ellis"}
+    end
+
+    test "no marker in the spec without a login, without a marker, or with auth: false", %{
+      tmp_dir: dir
+    } do
+      marker = %{"path" => "/patients", "contains" => "Jordan Ellis"}
+
+      none = Cdp.build_spec(marker_shot(dir, marker, %{"kind" => "none"}), "/c")
+      assert none["fixture_marker"] == nil
+
+      off = Cdp.build_spec(marker_shot(dir, Map.put(marker, "auth", false)), "/c")
+      assert off["fixture_marker"] == nil
+
+      assert Cdp.build_spec(shot(dir), "/c")["fixture_marker"] == nil
     end
 
     test "no login block when the config has none", %{tmp_dir: dir} do
@@ -346,6 +381,18 @@ defmodule Wardmast.Screenshots.Capture.Shooter.CdpTest do
       Cdp.shoot(shot(dir, %{ctx: %{node: fake_node(dir, out, code), chrome: "/bin/sh"}}))
     end
 
+    test "a redirected answer is {:redirected, requested, final}, paths only", %{tmp_dir: dir} do
+      out = ~s({"ok":false,"kind":"redirected","requested":"/home","final":"/dashboard"})
+      assert {:error, {:redirected, "/home", "/dashboard"}} = run_fake(dir, out)
+    end
+
+    test "the shot's allow_redirect reaches the runner spec", %{tmp_dir: dir} do
+      spec = Cdp.build_spec(shot(dir, %{entry: %{allow_redirect: true}}), "chrome", nil)
+      assert spec["shot"]["allow_redirect"] == true
+      spec = Cdp.build_spec(shot(dir), "chrome", nil)
+      assert spec["shot"]["allow_redirect"] == false
+    end
+
     test "ok", %{tmp_dir: dir} do
       assert {:ok, %{text: _}} = run_fake(dir, ~s({"ok":true,"blocked":[]}))
     end
@@ -393,6 +440,48 @@ defmodule Wardmast.Screenshots.Capture.Shooter.CdpTest do
                  dir,
                  ~s({"ok":false,"kind":"shot","reason":"login as \\"admin\\" did not succeed"})
                )
+    end
+
+    test "a fixture marker failure is its own error, worded here and never from the page", %{
+      tmp_dir: dir
+    } do
+      marker = %{"path" => "/patients", "contains" => "Jordan Ellis"}
+
+      node =
+        fake_node(
+          dir,
+          ~s({"ok":false,"kind":"fixture_marker","problem":"status","status":302,"reason":"SECRET-BODY"}),
+          0
+        )
+
+      ctx = %{node: node, chrome: "/bin/sh"}
+
+      assert {:error, {:fixture_marker, reason}} =
+               Cdp.shoot(marker_shot(dir, marker, @login, %{ctx: ctx}))
+
+      assert reason =~ "fixture_check"
+      assert reason =~ "/patients"
+      assert reason =~ "302"
+      refute reason =~ "SECRET-BODY"
+      refute reason =~ "Jordan Ellis"
+
+      for problem <- ~w(redirected missing) do
+        node =
+          fake_node(
+            dir,
+            ~s({"ok":false,"kind":"fixture_marker","problem":"#{problem}","reason":"SECRET-BODY"}),
+            0
+          )
+
+        assert {:error, {:fixture_marker, reason}} =
+                 Cdp.shoot(
+                   marker_shot(dir, marker, @login, %{ctx: %{node: node, chrome: "/bin/sh"}})
+                 )
+
+        assert reason =~ "/patients"
+        refute reason =~ "SECRET-BODY"
+        refute reason =~ "Jordan Ellis"
+      end
     end
 
     test "no answer at all is a shot error naming the exit status and output", %{tmp_dir: dir} do
@@ -472,6 +561,30 @@ defmodule Wardmast.Screenshots.Capture.Shooter.CdpTest do
       assert png?(ctx.dir)
     end
 
+    test "a transient empty response on the post-login path is retried, not a failure", ctx do
+      route = %{path: "/reports", entry: %{wait_for: %{"selector" => "#reports"}}}
+      id = "flaky#{System.unique_integer([:positive])}"
+
+      login =
+        @login
+        |> Map.put("post_login_path", "/flaky-switch/{{persona.tenant_id}}")
+        |> put_in(["personas", "admin", "tenant_id"], id)
+
+      assert {:ok, %{text: _}} =
+               real(ctx, Map.merge(route, %{login: login, ctx: tree_ctx(ctx.dir)}))
+
+      assert png?(ctx.dir)
+    end
+
+    test "a shot whose navigation is dropped on every attempt reports the request size on the first line (bd-b2e1ev)",
+         ctx do
+      assert {:error, {:shot, msg}} = real(ctx, %{path: "/always-drop"})
+      [first | _] = String.split(msg, "\n")
+      assert first =~ "ERR_EMPTY_RESPONSE"
+      assert first =~ "(after 4 attempts)"
+      assert first =~ ~r/\[request: url \d+ bytes, \d+ cookies = \d+ bytes of Cookie header\]/
+    end
+
     test "correct credentials reach the route and shoot it", ctx do
       assert {:ok, %{text: _}} = real(ctx, %{})
       assert png?(ctx.dir)
@@ -489,7 +602,31 @@ defmodule Wardmast.Screenshots.Capture.Shooter.CdpTest do
       assert {:error, {:shot, msg}} = real(ctx, %{login: login})
       assert msg =~ "did not succeed"
       assert msg =~ "/login"
+      # the final URL path and the visible alert text (first line only)
+      assert msg =~ "still on /login"
+      assert msg =~ "Invalid email or password"
+      refute msg =~ "second line"
       refute File.exists?(Path.join(ctx.dir, "shot.png"))
+    end
+
+    test "a LiveView-style form that ignores input before it connects still logs in", ctx do
+      login = Map.put(@login, "path", "/lv-login")
+      assert {:ok, %{text: texts}} = real(ctx, %{login: login})
+      assert Enum.join(texts, "\n") =~ "Dashboard"
+    end
+
+    test "an explicit login.ready_selector is awaited before filling", ctx do
+      login =
+        @login |> Map.put("path", "/lv-login") |> Map.put("ready_selector", "#main.phx-connected")
+
+      assert {:ok, %{text: _}} = real(ctx, %{login: login})
+    end
+
+    test "a ready_selector that never appears fails naming it", ctx do
+      login = @login |> Map.put("ready_selector", "#never") |> Map.put("timeout_ms", 1000)
+      assert {:error, {:shot, msg}} = real(ctx, %{login: login})
+      assert msg =~ "ready_selector"
+      assert msg =~ "#never"
     end
 
     test "an unmet success condition fails the shot with the condition in the reason", ctx do
@@ -530,10 +667,79 @@ defmodule Wardmast.Screenshots.Capture.Shooter.CdpTest do
       refute File.exists?(Path.join(ctx.dir, "shot.png"))
     end
 
+    test "a route that redirects to another page is reported, not shot (bd-92wtof)", ctx do
+      assert {:error, {:redirected, "/moved", "/home"}} =
+               real(ctx, %{path: "/moved", entry: %{path: "/moved"}})
+
+      refute File.exists?(Path.join(ctx.dir, "shot.png"))
+    end
+
+    test "allow_redirect keeps the redirect target's shot", ctx do
+      assert {:ok, _} =
+               real(ctx, %{path: "/moved", entry: %{path: "/moved", allow_redirect: true}})
+
+      assert png?(ctx.dir)
+    end
+
     test "a missing login field names the selector", ctx do
       login = Map.put(@login, "username_selector", "#nope")
       assert {:error, {:shot, msg}} = real(ctx, %{login: login})
       assert msg =~ "#nope"
+    end
+
+    # The marker path is login-gated (/home bounces an anonymous request to /login), as tonic's
+    # /patients is: only the logged-in browser can see it.
+    defp real_marker(ctx, marker, overrides \\ %{}) do
+      config = struct!(Config, login: @login, fixture_check: %{"marker" => marker})
+      real(ctx, Map.merge(%{config: config}, overrides))
+    end
+
+    test "a login-gated marker passes once the browser is logged in, before the shot", ctx do
+      assert {:ok, %{text: _}} =
+               real_marker(ctx, %{"path" => "/home", "contains" => "Dashboard"})
+
+      assert png?(ctx.dir)
+    end
+
+    test "the marker is checked after post_login_path", ctx do
+      login =
+        @login
+        |> Map.put("post_login_path", "/switch-tenant/{{persona.tenant_id}}?return_to=%2Fhome")
+        |> put_in(["personas", "admin", "tenant_id"], "harbor")
+
+      config =
+        struct!(Config,
+          login: login,
+          fixture_check: %{
+            "marker" => %{"path" => "/reports", "contains" => "Reports for harbor"}
+          }
+        )
+
+      assert {:ok, %{text: _}} = real(ctx, %{login: login, config: config})
+    end
+
+    test "a marker missing after login blocks the shot and never names the page", ctx do
+      assert {:error, {:fixture_marker, reason}} =
+               real_marker(ctx, %{"path" => "/home", "contains" => "Not On This Page"})
+
+      assert reason =~ "/home"
+      refute reason =~ "Dashboard"
+      refute File.exists?(Path.join(ctx.dir, "shot.png"))
+    end
+
+    test "a marker path that redirects away after login blocks the shot", ctx do
+      assert {:error, {:fixture_marker, reason}} =
+               real_marker(ctx, %{"path" => "/expired", "contains" => "Sign in"})
+
+      assert reason =~ "/expired"
+      refute File.exists?(Path.join(ctx.dir, "shot.png"))
+    end
+
+    test "a marker path that errors blocks the shot", ctx do
+      assert {:error, {:fixture_marker, reason}} =
+               real_marker(ctx, %{"path" => "/boom", "contains" => "boom"})
+
+      assert reason =~ "500"
     end
 
     test "404 and 500 routes map to http_status", ctx do

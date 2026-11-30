@@ -540,6 +540,12 @@ pod:       for role in [before(base), after(head)]:
     shot the booter re-probes readiness (`Booter.ready/2`); a dead app fails the capture as
     `:app_not_ready`, distinct from `:shot_failed`, and every failure for a side carries the tail
     of the app's server output as `server_log` in `capture.json`.
+  * **Login readiness and diagnostics (bd-886p6u).** A LiveView sign-in form resets when its
+    socket connects, so the runner waits for `login.ready_selector` (default, when the page has
+    `[data-phx-main]`: `[data-phx-main].phx-connected`; bounded by `login.timeout_ms`) before
+    filling. A failed login's reason carries the final URL path and the visible flash/alert text
+    (first line, at most 200 chars), and the `shot_failed` message names the side (`at the
+    merge-base` / `at the head`).
   * Tests: `Shooter.CdpTest` drives the real runner against a login-gated fixture app
     (`Wardmast.Test.CdpFixtureApp`) for correct and wrong credentials, both success conditions, an
     unmet condition, a session that does not hold, steps, `wait_for`, `target`, `full_page`,
@@ -614,6 +620,7 @@ characters. `selector` is a Playwright selector string (CSS, `text=`, `role=`,
       "wait_for": {"selector": "#modal", "state": "visible", "timeout_ms": 5000},  // optional, before capture
       "target": {"selector": "#modal"},   // optional: element screenshot; default = the viewport
       "full_page": false,                 // optional bool, default false; ignored with "target"; clipped to 8000 px tall
+      "allow_redirect": false,            // optional bool, default false; true keeps the shot even when the route redirects to another path (default: such a shot is recorded as "redirected", no image)
       "hide": ["#clock", ".relative-time"]// optional 0..5 selectors set to visibility:hidden (nondeterministic text)
     }
   ]
@@ -713,7 +720,7 @@ win; `env` and the `viewports`/`themes`/`seeds` maps merge by key, like `preview
     "seed_cmd":  "mix run priv/repo/screenshot_seeds.exs",               // runs after setup, every boot
     "seeds": {"empty": "mix run priv/repo/seeds_empty.exs"},             // named, picked by plans
     "port_env": "PORT",                      // default PORT
-    "port_range": "32000-32999",             // default; picks the in-pod port (never leased)
+    "port_range": "30000-31999",             // default; picks the in-pod port (never leased)
     "base_url": "http://127.0.0.1:{{port}}", // default; host must be 127.0.0.1 or localhost
     "env": {"DATABASE_PATH": "{{scratch}}/{{role}}.sqlite3", "PHX_HOST": "127.0.0.1"},
 
@@ -723,6 +730,7 @@ win; `env` and the `viewports`/`themes`/`seeds` maps merge by key, like `preview
       "kind": "form",                        // none | form | cmd
       "default_persona": "admin",
       "path": "/login", "username_selector": "#email", "password_selector": "#password",
+      "ready_selector": "[data-phx-main].phx-connected",  // optional: awaited on the sign-in page before filling; default that, when the page has [data-phx-main]
       "submit_selector": "button[type=submit]", "success": {"path_not": "/login"},  // and/or {"url_not_contains": "/sign-in"}; default: path_not = path
       "personas": {"admin": {"username": "admin@example.com", "password": "fixture-only-password"}}
       // kind "cmd": {"cmd": "mix run priv/repo/screenshot_login.exs {{persona}}", "personas": ["admin","viewer"], "default_persona": "admin"}
@@ -972,6 +980,16 @@ time a repo's `.env` is lying around, so this is enforced in layers, from the st
    (the message names the path, never the body; the app is still stopped). `arb config overview` /
    MCP `workspace_config_overview` (`screenshots_safety`) flag a repo without `fixture_check`. The
    probe sits at the boot, not before every shot: one boot serves one group of shots.
+   **With a `login` (bd-ckriya):** the marker path is normally behind it, and an anonymous `GET`
+   only ever answers a redirect to sign-in, so `probe_marker/3` stands down
+   (`Config.marker_in_session?/1`) and the CDP runner checks the marker in its own logged-in
+   session instead: after the login and `post_login_path`, before the shot's own navigation, it
+   opens `marker.path`, requires a final `200` on that path (a redirect away fails) and the
+   string in the page's text or DOM. Each shot's runner (a fresh context) does so, so nothing is
+   ever shot unchecked. The runner answers a problem code (`status` / `redirected` / `missing`
+   / `failed`) and the status only, and `Shooter.Cdp` words the reason from the configured path,
+   so no page content reaches it; the capture step maps `{:error, {:fixture_marker, reason}}` to
+   the same `:fixture_marker_mismatch`. `marker.auth: false` keeps the anonymous probe.
 5. **DOM text scan with withholding (the backstop).** Every shot also records the page's
    visible text (`innerText`) and `<img alt>`/`title` attributes, which are scanned
    **before the image leaves the pod** with:

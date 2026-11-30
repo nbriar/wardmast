@@ -598,6 +598,23 @@ defmodule Wardmast.Worker.ReviewGate do
 
   defp ci_wait_round(_issue), do: nil
 
+  @doc false
+  # Register the calling gate under `task_id` (`Wardmast.Worker.GateRegistry`, `:duplicate`) and
+  # return the pids of the gates ALREADY live for that ticket. A registry entry dies with its
+  # process, so a gate that stopped is never listed.
+  @spec register_gate(String.t()) :: [pid()]
+  def register_gate(task_id) when is_binary(task_id) do
+    others =
+      for {pid, _} <- Registry.lookup(Wardmast.Worker.GateRegistry, task_id),
+          pid != self() and Process.alive?(pid),
+          do: pid
+
+    {:ok, _} = Registry.register(Wardmast.Worker.GateRegistry, task_id, nil)
+    others
+  rescue
+    ArgumentError -> []
+  end
+
   @spec start_link([opt()]) :: GenServer.on_start()
   def start_link(opts) when is_list(opts), do: GenServer.start_link(__MODULE__, opts)
 
@@ -1051,6 +1068,21 @@ defmodule Wardmast.Worker.ReviewGate do
     author = Keyword.get(opts, :author)
     task_id = Keyword.fetch!(opts, :task_id)
 
+    # bd-a9q2sp (emr-5kb4kx): the gates of one ticket share a worktree and push the same
+    # branch; a second live one is never intended, so it is named when it starts.
+    case register_gate(task_id) do
+      [] ->
+        :ok
+
+      others ->
+        Logger.warning(
+          "ReviewGate: task=#{task_id} already has #{length(others)} live gate(s) " <>
+            "(#{Enum.map_join(others, ", ", &inspect/1)}); this one (round " <>
+            "#{Keyword.get(opts, :round, 1)}, #{if author, do: "with", else: "no"} author, " <>
+            "rearmed=#{Keyword.get(opts, :rearmed, false)}) pushes the same branch"
+        )
+    end
+
     state = %{
       author: author,
       task_id: task_id,
@@ -1319,6 +1351,10 @@ defmodule Wardmast.Worker.ReviewGate do
       # `%{sha:, checks:}`. A round that ends with no diff reruns CI instead of
       # parking, `ci_noop_reruns` times at most.
       ci_fix_pending: nil,
+      # What opened the revise round in flight: :reviewer (a REQUEST_CHANGES, a round
+      # row on record), :ci, :screenshots or :conflict (no reviewer behind it). nil
+      # before any round (a re-armed pass). Read when the implementer cannot start.
+      revise_source: nil,
       ci_noop_reruns: 0,
       # RW8: a pass held because the primary's own worker cap is 0
       # (`Wardmast.Nodes.LocalCapacity`): `%{token:, info:, resume:}`, else nil.
@@ -1563,6 +1599,7 @@ defmodule Wardmast.Worker.ReviewGate do
       | conflict_passes: n + 1,
         conflict_pass?: true,
         conflict_pass_head: current_head_sha(state),
+        revise_source: :conflict,
         phase: :revising
     }
 
@@ -2601,6 +2638,7 @@ defmodule Wardmast.Worker.ReviewGate do
   defp tell_author(_state, _msg), do: :ok
 
   defp ci_end_wait(%{ci_wait: nil, ci_rearmed: true} = state) do
+    state = hold_authorless_round(state)
     ReviewCi.put_marker(state.task_id, nil)
     %{state | ci_rearmed: false, phase: :reviewing}
   end
@@ -2608,10 +2646,37 @@ defmodule Wardmast.Worker.ReviewGate do
   defp ci_end_wait(%{ci_wait: nil} = state), do: %{state | phase: :reviewing}
 
   defp ci_end_wait(state) do
+    state = hold_authorless_round(state)
     ReviewCi.put_marker(state.task_id, nil)
     tell_author(state, {:__review_gate_ci_wait__, false})
     %{state | ci_wait: nil, phase: :reviewing}
   end
+
+  # bd-a9q2sp (emr-474wu2 / emr-5kb4kx): a gate with no author — re-armed at boot
+  # (`rearm_ci_wait/2`) or started authorless — is the only thing working the ticket,
+  # and the `ci_wait` marker the board and `Lifecycle.View` read it by dies with the
+  # wait. Between that moment and the reviewer's own `pass` marker (`mark_pass/3`) the
+  # gate does real work with no run behind it (the screenshot capture, the checkout, a
+  # reviewer held for capacity), so a ticket whose author's run ended `interrupted`
+  # read as `run_crashed` once the orphan grace passed and the attention sweep ticked,
+  # and was resumed by hand. Cover that stretch with the `pass` marker a held round
+  # gets (`hold_marker/1`), written BEFORE the `ci_wait` one is cleared so the ticket
+  # is never uncovered. `mark_pass/3` replaces it with the running reviewer's.
+  defp hold_authorless_round(%{author: nil, pass_marked?: false} = state) do
+    marker =
+      state
+      |> ReviewPass.marker(:reviewing, state.review_id, state.timeout_ms)
+      |> Map.put(:held, true)
+
+    safe(fn -> ReviewPass.put(state.task_id, marker) end)
+    # `held_marked?` stays false on purpose: this marker is the reviewer's cover, not a
+    # held fix round's. If the round that follows is a held fix round (red CI, no
+    # capacity), `hold_marker/1` must still write its own `:revising` marker over it,
+    # or a restart would restore a review pass and lose the fix round.
+    %{state | pass_marked?: true}
+  end
+
+  defp hold_authorless_round(state), do: state
 
   # The review checkout is cut from origin AFTER CI was read. If the branch moved
   # in between, CI did not vouch for what the reviewer is about to read: wait on
@@ -4836,6 +4901,7 @@ defmodule Wardmast.Worker.ReviewGate do
   # `{:done, state}` (escalated) if the implementer couldn't be spawned.
   defp enter_revise(state, findings, source \\ :reviewer) do
     state = record_enter_revise_thread(state, findings, source)
+    state = %{state | revise_source: source}
 
     state =
       if source == :reviewer,
@@ -4986,7 +5052,7 @@ defmodule Wardmast.Worker.ReviewGate do
         launch_implementer_now(%{state | fix_refusal_retries: retries}, findings, prompt_prefix)
 
       _ ->
-        park_unstartable_implementer(state, reason)
+        park_unstartable_implementer(state, reason, findings)
     end
   end
 
@@ -5003,7 +5069,12 @@ defmodule Wardmast.Worker.ReviewGate do
   defp refusal_retry_id(id, %{fix_refusal_retries: 0}), do: id
   defp refusal_retry_id(id, %{fix_refusal_retries: n}), do: "#{id}#r#{n}"
 
-  defp park_unstartable_implementer(state, reason) do
+  defp park_unstartable_implementer(state, reason, findings) do
+    Logger.warning(
+      "ReviewGate: task=#{state.task_id} round #{state.round} implementer could not be " <>
+        "spawned: #{inspect(reason)}"
+    )
+
     state =
       record_thread(
         state,
@@ -5012,12 +5083,51 @@ defmodule Wardmast.Worker.ReviewGate do
         "The implementer worker could not be spawned: #{inspect(reason)}"
       )
 
-    # bd-9zuvbh: an implementer that could not be spawned is a liveness
-    # failure, and when the reject it was standing in for came from a
-    # verdict guard the PR still has a reviewer's APPROVE on it. Same split
-    # as the round cap: park that, fail a genuine REQUEST_CHANGES.
-    {:done, finish(state, terminal_reject_verdict(state))}
+    {:done, finish(state, unstartable_verdict(state, reason, findings))}
   end
+
+  # GitHub #1657: what an implementer that cannot start reports depends on what
+  # opened the round.
+  #
+  #   * A reviewer's REQUEST_CHANGES (a round row is on record) stays one: the
+  #     reviewer did reject the head, and the author's own fix round is the
+  #     recovery (bd-9zuvbh: a verdict guard's reject parks instead).
+  #   * Red CI, a screenshot requirement or a conflict-resolve pass has no reviewer
+  #     behind it. No reviewer rejected the head and no round row exists, so
+  #     delivering REQUEST_CHANGES invented a verdict, put the gate's thread in as
+  #     its findings ("not converged after N round(s)") and, identical on the next
+  #     resume, read as "not converging". It is reported as what it is, an
+  #     inconclusive gate (`{:no_verdict, _}`: parked, escalated, no fix round, no
+  #     findings digest), naming the failure.
+  defp unstartable_verdict(%{revise_source: source} = state, reason, findings)
+       when source in [:ci, :screenshots, :conflict],
+       do: {:no_verdict, unstartable_payload(state, source, reason, findings)}
+
+  defp unstartable_verdict(state, _reason, _findings), do: terminal_reject_verdict(state)
+
+  defp unstartable_payload(state, source, reason, findings) do
+    """
+    ReviewGate could not start the implementer for the #{revise_source_label(source)} \
+    round (round #{state.round}, head #{state.head_sha}).
+
+    The implementer could not be spawned:
+
+        #{inspect(reason)}
+
+    This is an infrastructure failure, not a reviewer's verdict: no reviewer \
+    rejected this head in this pass, and no fix round has run for the findings \
+    below. Fix what stopped the implementer, then re-run the review.
+
+    ## What the round was opened for
+
+    #{cap(to_string(findings), 4_000)}
+    """
+    |> String.trim()
+  end
+
+  defp revise_source_label(:ci), do: "red-CI fix"
+  defp revise_source_label(:screenshots), do: "UI-screenshot"
+  defp revise_source_label(:conflict), do: "conflict-resolve"
 
   # ---- the remote must not move under a fix round (bd-bq8c8a) --------------
   #
@@ -8677,7 +8787,7 @@ defmodule Wardmast.Worker.ReviewGate do
         end_refused_reviewer(pid, state, reason)
 
       true ->
-        :ok
+        discard_unstarted(pid, reason)
     end
 
     error
@@ -8705,8 +8815,20 @@ defmodule Wardmast.Worker.ReviewGate do
         safe(fn -> Worker.stop(pid, :normal, 5_000) end)
 
       :error ->
-        :ok
+        discard_unstarted(pid, reason)
     end
+  end
+
+  # GitHub #1657: a pass whose start failed after its worker was registered
+  # (`:starting`, no agent) is discarded: ended `interrupted` with the typed
+  # `:spawn_failed` cause, then stopped so its id is free. Left registered it
+  # stayed the ticket's "current run" for good (`worker_list`, `arb prime`),
+  # and the next round with the same id was handed it back
+  # (`start_worker_process/4`). Best-effort: a worker already gone is fine.
+  defp discard_unstarted(pid, reason) do
+    safe(fn -> Worker.interrupt(pid, StopReason.spawn_failed(reason)) end)
+    safe(fn -> Worker.stop(pid, :normal, 5_000) end)
+    :ok
   end
 
   # bd-40pzpj: under `most_quota` routing the task's implementer pin decides
@@ -8770,8 +8892,30 @@ defmodule Wardmast.Worker.ReviewGate do
            meta: worker_meta(state, role, revision)
          ) do
       {:ok, pid} -> {:ok, pid}
-      {:error, {:already_started, pid}} -> {:ok, pid}
+      {:error, {:already_started, pid}} -> reuse_or_replace(pid, state, id, role, revision)
       {:error, reason} -> {:error, {:worker_start_failed, reason}}
+    end
+  end
+
+  # GitHub #1657: the gate launches one pass at a time, so a worker already
+  # registered under this pass's id that is still `:starting` with no agent is a
+  # leftover of an earlier start that failed — never a pass in flight. Handing it
+  # back (as every `already_started` once was) ran the round on a dead
+  # registration; it is discarded and the pass gets a worker of its own. Any other
+  # registered worker is reused as before.
+  defp reuse_or_replace(pid, state, id, role, revision) do
+    case safe(fn -> Worker.state(pid) end) do
+      %{state: :starting, agent_live: false} ->
+        Logger.warning(
+          "ReviewGate: task=#{state.task_id} found a stuck `:starting` worker #{id} with " <>
+            "no agent; discarding it and starting the #{role} afresh"
+        )
+
+        discard_unstarted(pid, :ghost_worker)
+        start_worker_process(state, id, role, revision)
+
+      _ ->
+        {:ok, pid}
     end
   end
 

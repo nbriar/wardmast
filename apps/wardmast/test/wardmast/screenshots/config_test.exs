@@ -29,7 +29,10 @@ defmodule Wardmast.Screenshots.ConfigTest do
       assert c.plan_required == true
       assert c.base_url == "http://127.0.0.1:{{port}}"
       assert c.port_env == "PORT"
-      assert c.port_range == {32_000, 32_999}
+      assert c.port_range == {30_000, 31_999}
+      {_lo, hi} = c.port_range
+      {elo, _ehi} = Config.ephemeral_range()
+      assert hi < elo and hi < 32_768 and elem(c.port_range, 0) > 29_999
       assert c.login == %{"kind" => "none"}
       assert Map.keys(c.viewports) |> Enum.sort() == ["desktop", "mobile"]
       assert c.default_viewports == ["desktop"]
@@ -125,7 +128,7 @@ defmodule Wardmast.Screenshots.ConfigTest do
           "seed_cmd" => "mix run seeds.exs",
           "seeds" => %{"empty" => "mix run e.exs"},
           "port_env" => "PORT",
-          "port_range" => "32000-32999",
+          "port_range" => "30000-31999",
           "base_url" => "http://localhost:{{port}}",
           "env" => %{"DATABASE_PATH" => "{{scratch}}/{{role}}.sqlite3", "PHX_HOST" => "127.0.0.1"},
           "ready" => %{"path" => "/", "timeout_seconds" => 180, "expect" => "2xx"},
@@ -136,6 +139,7 @@ defmodule Wardmast.Screenshots.ConfigTest do
             "username_selector" => "#email",
             "password_selector" => "#password",
             "submit_selector" => "button",
+            "ready_selector" => "[data-phx-main].phx-connected",
             "success" => %{"path_not" => "/login", "url_not_contains" => "/sign-in"},
             "personas" => %{"admin" => %{"username" => "a@example.com", "password" => "pw"}}
           },
@@ -229,6 +233,9 @@ defmodule Wardmast.Screenshots.ConfigTest do
       assert [_] = errors(%{"limits" => %{"max_shots" => 0}})
       assert [_] = errors(%{"limits" => %{"max_captures_per_ticket" => 0}})
       assert [_] = errors(%{"port_range" => "20000-20100"})
+      assert [msg] = errors(%{"port_range" => "32000-32999"})
+      assert msg =~ "ephemeral"
+      assert [] = errors(%{"port_range" => "31000-31999"})
       assert [_] = errors(%{"default_viewports" => ["nope"]})
     end
 
@@ -237,6 +244,21 @@ defmodule Wardmast.Screenshots.ConfigTest do
       assert errors(%{"limits" => %{"merge_wait_seconds" => 900}}) == []
       assert [_] = errors(%{"limits" => %{"merge_wait_seconds" => 0}})
       assert [_] = errors(%{"limits" => %{"bogus_limit" => 1}})
+    end
+
+    test "login.ready_selector must be a non-empty string" do
+      form = %{
+        "kind" => "form",
+        "path" => "/l",
+        "username_selector" => "#u",
+        "password_selector" => "#p",
+        "submit_selector" => "#s",
+        "default_persona" => "a",
+        "personas" => %{"a" => %{"username" => "u", "password" => "p"}}
+      }
+
+      assert [] = errors(%{"login" => Map.put(form, "ready_selector", "#ok")})
+      assert [_] = errors(%{"login" => Map.put(form, "ready_selector", "")})
     end
 
     test "login kinds" do
@@ -395,13 +417,13 @@ defmodule Wardmast.Screenshots.ConfigTest do
       assert [msg] = errors_s(both)
       assert msg =~ "port 5432"
 
-      assert [msg] = errors_s(%{"pg" => Map.put(@postgres, "port", 32_100)})
+      assert [msg] = errors_s(%{"pg" => Map.put(@postgres, "port", 30_100)})
       assert msg =~ "port_range"
 
       assert [] =
                Config.validate(
                  Map.merge(@minimal, %{
-                   "port_range" => "40000-40100",
+                   "port_range" => "31000-31100",
                    "services" => %{"pg" => Map.put(@postgres, "port", 32_100)}
                  }),
                  "s"
@@ -752,6 +774,30 @@ defmodule Wardmast.Screenshots.ConfigTest do
              ] = Config.safety_overview(workspace)
 
       assert warning =~ "no fixture_check"
+    end
+
+    test "fixture_check.marker.auth is an optional boolean" do
+      marker = fn extra ->
+        %{
+          "fixture_check" => %{"marker" => Map.merge(%{"path" => "/p", "contains" => "x"}, extra)}
+        }
+      end
+
+      assert Config.validate(Map.merge(@minimal, marker.(%{})), "s") == []
+      assert Config.validate(Map.merge(@minimal, marker.(%{"auth" => false})), "s") == []
+      assert Config.validate(Map.merge(@minimal, marker.(%{"auth" => true})), "s") == []
+      assert [_] = Config.validate(Map.merge(@minimal, marker.(%{"auth" => "no"})), "s")
+    end
+
+    test "marker_in_session?/1: a login puts the marker check in the logged-in browser" do
+      form = %{"kind" => "form"}
+      marker = %{"marker" => %{"path" => "/p", "contains" => "x"}}
+      off = %{"marker" => Map.put(marker["marker"], "auth", false)}
+
+      assert Config.marker_in_session?(%Config{login: form, fixture_check: marker})
+      refute Config.marker_in_session?(%Config{login: form, fixture_check: off})
+      refute Config.marker_in_session?(%Config{login: %{"kind" => "none"}, fixture_check: marker})
+      refute Config.marker_in_session?(%Config{login: form, fixture_check: nil})
     end
 
     test "a workspace with no repos has nothing to flag" do

@@ -697,7 +697,7 @@ defmodule Wardmast.Tasks.Workspace.ConfigSchema do
                         seed_cmd         runs after setup on every boot
                         seeds            map name -> command, picked by plans
                         port_env         default "PORT"
-                        port_range       default "32000-32999"; never the worker range
+                        port_range       default "30000-31999"; never the worker range
                         base_url         default "http://127.0.0.1:{{port}}"; loopback only
                         env              map of variables; no proxy vars, no scrubbed
                                          credential keys, no non-loopback URLs
@@ -706,7 +706,9 @@ defmodule Wardmast.Tasks.Workspace.ConfigSchema do
                                          preview.ready_path/ready_timeout
                         login            {kind "none"|"form"|"cmd", default_persona,
                                          personas, ...}: form takes path, username_selector,
-                                         password_selector, submit_selector, success and a
+                                         password_selector, submit_selector, ready_selector
+                                         (optional; awaited before filling, default the
+                                         LiveView socket), success and a
                                          personas map of FIXTURE credentials; cmd takes cmd
                                          (may use {{persona}}) and a personas name list.
                                          success = {path_not: "/login"} (the browser left
@@ -725,7 +727,11 @@ defmodule Wardmast.Tasks.Workspace.ConfigSchema do
                         themes           map name -> {color_scheme, local_storage, query};
                                          defaults light and dark
                         default_themes   default ["light"]
-                        fixture_check    {marker: {path, contains}} proving fixture data
+                        fixture_check    {marker: {path, contains, auth?}} proving fixture
+                                         data before any shot: with a login it is checked in
+                                         the logged-in browser (after login/post_login_path,
+                                         final 200 on the path, no redirect away); without
+                                         one, or with auth: false, by an anonymous GET
                         deny_patterns    extra regexes for the DOM text scan
                         fixture_email_domains  default example.com/.org/.net, test, invalid,
                                          localhost
