@@ -2338,7 +2338,8 @@ defmodule WardmastWeb.BoardLive do
   # The compact card's step: what the ticket is doing now. Its dot is green
   # while an agent runs, amber when the operator has to act, grey otherwise.
   # It links where the next move is made, and its title carries the run's
-  # live activity.
+  # live activity. Its empty `phx-click` keeps the card's own navigation off
+  # the click, a cmd/ctrl-click to a new tab included (see `pr_chip/1`).
   defp step_chip(assigns) do
     assigns = assign(assigns, :tone, step_tone(assigns.card))
 
@@ -2346,6 +2347,7 @@ defmodule WardmastWeb.BoardLive do
     <.link
       :if={@href}
       navigate={@href}
+      phx-click={%JS{}}
       data-detail={@column}
       data-step={@card[:step]}
       title={@hint}
@@ -2395,8 +2397,15 @@ defmodule WardmastWeb.BoardLive do
 
   # The ticket's PR or MR, short (`#6332`, `!77`), the full ref in its title.
   # It opens `merger_url`, the forge's own page whichever forge recorded it,
-  # in a new tab; `stopPropagation` keeps the click from also running the
-  # card's own navigation to the ticket.
+  # in a new tab, and the board stays where it is.
+  #
+  # The card around it navigates on `phx-click`, and LiveView runs the
+  # *nearest* `phx-click` to the clicked element. An inline
+  # `onclick="event.stopPropagation()"` cannot stop that: the CSP
+  # (`script-src 'self'`, no `'unsafe-inline'`) blocks inline handlers. The
+  # link's own empty `phx-click` (`%JS{}`, no commands) makes it the nearest
+  # binding instead, so the card's navigation never runs, and LiveView leaves
+  # the link's default (open the tab) alone.
   defp pr_chip(assigns) do
     assigns = assign(assigns, :short, short_pr_ref(assigns.ref))
 
@@ -2406,7 +2415,7 @@ defmodule WardmastWeb.BoardLive do
       href={@href}
       target="_blank"
       rel="noopener noreferrer"
-      onclick="event.stopPropagation()"
+      phx-click={%JS{}}
       data-role="pr-link"
       title={"Open " <> @ref}
       class={[pr_chip_class(), "hover:underline"]}

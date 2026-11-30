@@ -874,7 +874,7 @@ defmodule WardmastWeb.ReviewIndexLive do
                     target="_blank"
                     rel="noopener noreferrer"
                     class="hover:underline"
-                    onclick="event.stopPropagation()"
+                    phx-click={%JS{}}
                   >
                     {pr_label(record)}
                   </a>
